@@ -1,7 +1,10 @@
-import 'dart:convert';
+dart_code = r"""import 'dart:convert';
+import 'dart:io';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:syncfusion_flutter_pdf/pdf.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -73,10 +76,11 @@ class BudgetCategory {
 
 class BudgetTransaction {
   String id;
-  String type;
+  String type; // 'expense' or 'income'
   double amount;
-  String date;
-  String note;
+  String date; // YYYY-MM-DD
+  String note; // Clean display title
+  String rawDescription; // Original bank statement string if imported
   String? categoryId;
   int createdAt;
 
@@ -86,6 +90,7 @@ class BudgetTransaction {
     required this.amount,
     required this.date,
     required this.note,
+    this.rawDescription = '',
     this.categoryId,
     required this.createdAt,
   });
@@ -96,6 +101,7 @@ class BudgetTransaction {
         'amount': amount,
         'date': date,
         'note': note,
+        'rawDescription': rawDescription,
         'categoryId': categoryId,
         'createdAt': createdAt,
       };
@@ -107,6 +113,7 @@ class BudgetTransaction {
       amount: (json['amount'] as num?)?.toDouble() ?? 0.0,
       date: json['date']?.toString() ?? '2026-11-01',
       note: json['note']?.toString() ?? '',
+      rawDescription: json['rawDescription']?.toString() ?? '',
       categoryId: json['categoryId']?.toString(),
       createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
     );
@@ -147,6 +154,66 @@ class RecurringTemplate {
   }
 }
 
+class MerchantRule {
+  String id;
+  String keyword; // Uppercase substring to match against bank descriptions
+  String cleanName; // Friendly display name (e.g., "Coles", "Ampol Fuel")
+  String type; // 'expense' or 'income'
+  String? categoryId;
+
+  MerchantRule({
+    required this.id,
+    required this.keyword,
+    required this.cleanName,
+    required this.type,
+    this.categoryId,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'keyword': keyword,
+        'cleanName': cleanName,
+        'type': type,
+        'categoryId': categoryId,
+      };
+
+  factory MerchantRule.fromJson(Map<String, dynamic> json) {
+    return MerchantRule(
+      id: json['id']?.toString() ?? '',
+      keyword: json['keyword']?.toString().toUpperCase() ?? '',
+      cleanName: json['cleanName']?.toString() ?? '',
+      type: json['type']?.toString() ?? 'expense',
+      categoryId: json['categoryId']?.toString(),
+    );
+  }
+}
+
+class ParsedStatementItem {
+  final String date;
+  final String rawDescription;
+  String cleanName;
+  String type; // 'expense' or 'income'
+  final double amount;
+  String? categoryId;
+  bool matchedRule;
+  bool rememberRule;
+  String ruleKeyword;
+  bool includeInImport;
+
+  ParsedStatementItem({
+    required this.date,
+    required this.rawDescription,
+    required this.cleanName,
+    required this.type,
+    required this.amount,
+    this.categoryId,
+    this.matchedRule = false,
+    this.rememberRule = true,
+    required this.ruleKeyword,
+    this.includeInImport = true,
+  });
+}
+
 class BudgetHomeScreen extends StatefulWidget {
   const BudgetHomeScreen({super.key});
 
@@ -155,7 +222,8 @@ class BudgetHomeScreen extends StatefulWidget {
 }
 
 class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
-  static const String storageKey = 'pocketledger_native_v1';
+  static const String storageKey = 'pocketledger_native_v2';
+  static const String legacyStorageKey = 'pocketledger_native_v1';
 
   static const List<int> paletteColors = [
     0xFF10B981,
@@ -173,10 +241,12 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
   int _currentTabIndex = 0;
   late String _activeYearMonth;
   bool _isLoading = true;
+  bool _isParsingPdf = false;
 
   List<BudgetCategory> _categories = [];
   List<BudgetTransaction> _transactions = [];
   List<RecurringTemplate> _recurring = [];
+  List<MerchantRule> _merchantRules = [];
 
   String _searchQuery = '';
   String _filterType = 'all';
@@ -254,12 +324,15 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
   Future<void> _loadData() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString(storageKey);
+      String? raw = prefs.getString(storageKey);
+      raw ??= prefs.getString(legacyStorageKey);
+
       if (raw == null || raw.isEmpty) {
         setState(() {
           _categories = _getDefaultCategories();
           _transactions = [];
           _recurring = [];
+          _merchantRules = [];
           _isLoading = false;
         });
         await _saveData();
@@ -270,6 +343,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
       final List<dynamic> catList = decoded['categories'] ?? [];
       final List<dynamic> txList = decoded['transactions'] ?? [];
       final List<dynamic> recList = decoded['recurring'] ?? [];
+      final List<dynamic> ruleList = decoded['merchantRules'] ?? [];
 
       setState(() {
         _categories = catList
@@ -286,6 +360,9 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
             .map((e) =>
                 RecurringTemplate.fromJson(Map<String, dynamic>.from(e)))
             .toList();
+        _merchantRules = ruleList
+            .map((e) => MerchantRule.fromJson(Map<String, dynamic>.from(e)))
+            .toList();
         _isLoading = false;
       });
     } catch (e) {
@@ -293,6 +370,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
         _categories = _getDefaultCategories();
         _transactions = [];
         _recurring = [];
+        _merchantRules = [];
         _isLoading = false;
       });
     }
@@ -304,6 +382,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
       'categories': _categories.map((e) => e.toJson()).toList(),
       'transactions': _transactions.map((e) => e.toJson()).toList(),
       'recurring': _recurring.map((e) => e.toJson()).toList(),
+      'merchantRules': _merchantRules.map((e) => e.toJson()).toList(),
     });
     await prefs.setString(storageKey, payload);
   }
@@ -398,15 +477,809 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
       SnackBar(
         content: Text(msg),
         behavior: SnackBarBehavior.floating,
-        duration: const Duration(seconds: 2),
+        duration: const Duration(seconds: 3),
       ),
     );
   }
 
+  // ===========================================================================
+  // BANKWEST PDF STATEMENT IMPORTER & MERCHANT MEMORY ENGINE
+  // ===========================================================================
+
+  Future<void> _pickAndParsePdfStatement() async {
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['pdf'],
+        withData: true,
+      );
+      if (result == null || result.files.isEmpty) return;
+
+      setState(() => _isParsingPdf = true);
+
+      final pickedFile = result.files.first;
+      Uint8List? bytes = pickedFile.bytes;
+      if (bytes == null && pickedFile.path != null) {
+        bytes = await File(pickedFile.path!).readAsBytes();
+      }
+
+      if (bytes == null) {
+        setState(() => _isParsingPdf = false);
+        _showSnack('Could not read the selected PDF file.');
+        return;
+      }
+
+      final PdfDocument document = PdfDocument(inputBytes: bytes);
+      final PdfTextExtractor extractor = PdfTextExtractor(document);
+      final String fullText = extractor.extractText();
+      document.dispose();
+
+      final List<ParsedStatementItem> parsed = _parseBankwestText(fullText);
+
+      setState(() => _isParsingPdf = false);
+
+      if (parsed.isEmpty) {
+        _showSnack(
+          'No transactions found in this PDF. Make sure it is a digital Bankwest eStatement.',
+        );
+        return;
+      }
+
+      if (!mounted) return;
+      _openStatementReviewSheet(parsed);
+    } catch (e) {
+      setState(() => _isParsingPdf = false);
+      _showSnack('Error reading PDF: $e');
+    }
+  }
+
+  String _extractSuggestedKeyword(String rawDesc) {
+    String cleaned = rawDesc.toUpperCase();
+    // Strip common Australian bank noise prefixes/suffixes
+    cleaned = cleaned.replaceAll(
+      RegExp(
+        r'\b(VISA PURCHASE|EFTPOS PURCHASE|DIRECT DEBIT|DIRECT CREDIT|IB BPAY|IB PAYMENT|OSKO PAYMENT|PAYID|TRANSFER TO|TRANSFER FROM|AUTHORISATION ONLY|CARD \d+|VALUE DATE:? \d{2}/\d{2}/\d{2,4}|\d{2}:\d{2}(AM|PM)?)\b',
+      ),
+      ' ',
+    );
+    // Remove long reference numbers and standalone dates
+    cleaned = cleaned.replaceAll(RegExp(r'\b\d{4,}\b'), ' ');
+    cleaned = cleaned.replaceAll(RegExp(r'\b\d{1,2}[/-]\d{1,2}([/-]\d{2,4})?\b'), ' ');
+    cleaned = cleaned.replaceAll(RegExp(r'\s+'), ' ').trim();
+
+    if (cleaned.isEmpty) return rawDesc.trim().toUpperCase();
+    final words = cleaned.split(' ').where((w) => w.length > 1).toList();
+    if (words.isEmpty) return cleaned;
+    return words.take(3).join(' ');
+  }
+
+  String _toTitleCase(String input) {
+    if (input.isEmpty) return input;
+    return input
+        .toLowerCase()
+        .split(' ')
+        .map((w) => w.isEmpty ? '' : '${w[0].toUpperCase()}${w.substring(1)}')
+        .join(' ');
+  }
+
+  MerchantRule? _matchMerchantRule(String rawDesc) {
+    final upper = rawDesc.toUpperCase();
+    // Prefer longer, more specific keyword matches first
+    final sortedRules = List<MerchantRule>.from(_merchantRules)
+      ..sort((a, b) => b.keyword.length.compareTo(a.keyword.length));
+    for (final rule in sortedRules) {
+      if (rule.keyword.isNotEmpty && upper.contains(rule.keyword)) {
+        return rule;
+      }
+    }
+    return null;
+  }
+
+  List<ParsedStatementItem> _parseBankwestText(String rawText) {
+    final List<ParsedStatementItem> results = [];
+    final lines = rawText
+        .split(RegExp(r'\r?\n'))
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty)
+        .toList();
+
+    // Detect statement year fallback from period headers (e.g. "Period 14 Mar 26 - 13 Apr 26" or "2026")
+    int fallbackYear = DateTime.now().year;
+    final yearMatch = RegExp(r'\b(202\d)\b').firstMatch(rawText);
+    if (yearMatch != null) {
+      fallbackYear = int.tryParse(yearMatch.group(1)!) ?? fallbackYear;
+    }
+
+    const monthMap = {
+      'JAN': 1,
+      'FEB': 2,
+      'MAR': 3,
+      'APR': 4,
+      'MAY': 5,
+      'JUN': 6,
+      'JUL': 7,
+      'AUG': 8,
+      'SEP': 9,
+      'OCT': 10,
+      'NOV': 11,
+      'DEC': 12,
+    };
+
+    // Bankwest formats: "14 MAR 26 ..." or "14 Mar 2026 ..." or "14/03/2026 ..." or "14/03 ..."
+    final RegExp bwTextDateRegex = RegExp(
+      r'^(\d{1,2})\s+(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(?:\s+(\d{2,4}))?\b\s*(.*)$',
+      caseSensitive: false,
+    );
+    final RegExp bwSlashDateRegex = RegExp(
+      r'^(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b\s*(.*)$',
+    );
+    final RegExp amountRegex = RegExp(r'(-?\$?\d{1,3}(?:,\d{3})*\.\d{2})');
+
+    String? currentDateIso;
+    StringBuffer currentDescBuffer = StringBuffer();
+    List<double> currentAmounts = [];
+    double? previousBalance;
+
+    void flushEntry() {
+      if (currentDateIso == null || currentAmounts.isEmpty) {
+        currentDateIso = null;
+        currentDescBuffer.clear();
+        currentAmounts.clear();
+        return;
+      }
+
+      String desc = currentDescBuffer.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
+      final String upperDesc = desc.toUpperCase();
+
+      // Skip opening/closing balance lines and pending authorisations
+      if (upperDesc.contains('OPENING BALANCE') ||
+          upperDesc.contains('CLOSING BALANCE') ||
+          upperDesc.contains('BROUGHT FORWARD') ||
+          upperDesc.contains('CARRIED FORWARD') ||
+          upperDesc.contains('TOTAL DEBITS') ||
+          upperDesc.contains('TOTAL CREDITS')) {
+        if (currentAmounts.isNotEmpty) {
+          previousBalance = currentAmounts.last;
+        }
+        currentDateIso = null;
+        currentDescBuffer.clear();
+        currentAmounts.clear();
+        return;
+      }
+
+      if (upperDesc.contains('AUTHORISATION ONLY')) {
+        currentDateIso = null;
+        currentDescBuffer.clear();
+        currentAmounts.clear();
+        return;
+      }
+
+      double txAmount = 0.0;
+      String txType = 'expense';
+
+      if (currentAmounts.length >= 2) {
+        // Bankwest row usually ends with [Transaction Amount, Running Balance]
+        final double candidateAmount = currentAmounts[currentAmounts.length - 2].abs();
+        final double newBalance = currentAmounts.last;
+        txAmount = candidateAmount;
+
+        if (previousBalance != null) {
+          final double diff = newBalance - previousBalance!;
+          if ((diff - candidateAmount).abs() < 0.05) {
+            txType = 'income';
+          } else if ((diff + candidateAmount).abs() < 0.05) {
+            txType = 'expense';
+          } else {
+            txType = _inferTypeFromKeywords(upperDesc);
+          }
+        } else {
+          txType = _inferTypeFromKeywords(upperDesc);
+        }
+        previousBalance = newBalance;
+      } else {
+        final double singleVal = currentAmounts.first;
+        txAmount = singleVal.abs();
+        if (singleVal < 0) {
+          txType = 'expense';
+        } else {
+          txType = _inferTypeFromKeywords(upperDesc);
+        }
+      }
+
+      if (txAmount > 0 && desc.isNotEmpty) {
+        final MerchantRule? matched = _matchMerchantRule(desc);
+        final String suggestedKw = _extractSuggestedKeyword(desc);
+        final String cleanTitle =
+            matched != null && matched.cleanName.isNotEmpty
+                ? matched.cleanName
+                : _toTitleCase(suggestedKw);
+
+        final String finalType = matched?.type ?? txType;
+        String? catId = matched?.categoryId;
+        if (finalType == 'expense' &&
+            (catId == null || !_categories.any((c) => c.id == catId))) {
+          catId = _categories.isNotEmpty ? _categories.first.id : null;
+        }
+
+        // Check if an identical transaction (same date, amount, and raw description) is already saved
+        final bool alreadyImported = _transactions.any(
+          (t) =>
+              t.date == currentDateIso &&
+              (t.amount - txAmount).abs() < 0.01 &&
+              (t.rawDescription == desc || t.note == cleanTitle),
+        );
+
+        results.add(
+          ParsedStatementItem(
+            date: currentDateIso!,
+            rawDescription: desc,
+            cleanName: cleanTitle,
+            type: finalType,
+            amount: txAmount,
+            categoryId: finalType == 'expense' ? catId : null,
+            matchedRule: matched != null,
+            rememberRule: matched == null, // Pre-checked for new unknown merchants
+            ruleKeyword: matched?.keyword ?? suggestedKw,
+            includeInImport: !alreadyImported,
+          ),
+        );
+      }
+
+      currentDateIso = null;
+      currentDescBuffer.clear();
+      currentAmounts.clear();
+    }
+
+    for (final line in lines) {
+      // Skip obvious page headers/footers
+      if (line.startsWith('Page ') ||
+          line.startsWith('BSB Number') ||
+          line.startsWith('Account Number') ||
+          line.startsWith('Date Particulars')) {
+        continue;
+      }
+
+      String? parsedDate;
+      String remainder = '';
+
+      final mText = bwTextDateRegex.firstMatch(line);
+      if (mText != null) {
+        final int day = int.parse(mText.group(1)!);
+        final int month = monthMap[mText.group(2)!.toUpperCase()] ?? 1;
+        int year = fallbackYear;
+        if (mText.group(3) != null) {
+          final int yRaw = int.parse(mText.group(3)!);
+          year = yRaw < 100 ? 2000 + yRaw : yRaw;
+          fallbackYear = year;
+        }
+        parsedDate =
+            '$year-${month.toString().padLeft(2, '0')}-${day.toString().padLeft(2, '0')}';
+        remainder = mText.group(4) ?? '';
+      } else {
+        final mSlash = bwSlashDateRegex.firstMatch(line);
+        if (mSlash != null) {
+          final int day = int.parse(mSlash.group(1)!);
+          final int month = int.parse(mSlash.group(2)!);
+          if (day >= 1 && day <= 31 && month >= 1 && month <= 12) {
+            int year = fallbackYear;
+            if (mSlash.group(3) != null) {
+              final int yRaw = int.parse(mSlash.group(3)!);
+              year = yRaw < 100 ? 2000 + yRaw : yRaw;
+              fallbackYear = year;
+            }
+            parsedDate =
+                '$year-${month.toString().padLeft(2, '0')}-${day.toString().padLeft(2, '0')}';
+            remainder = mSlash.group(4) ?? '';
+          }
+        }
+      }
+
+      if (parsedDate != null) {
+        flushEntry();
+        currentDateIso = parsedDate;
+        final matches = amountRegex.allMatches(remainder).toList();
+        if (matches.isNotEmpty) {
+          final String textPart =
+              remainder.substring(0, matches.first.start).trim();
+          if (textPart.isNotEmpty) currentDescBuffer.write(textPart);
+          for (final m in matches) {
+            final cleanNum =
+                m.group(1)!.replaceAll('\$', '').replaceAll(',', '');
+            final val = double.tryParse(cleanNum);
+            if (val != null) currentAmounts.add(val);
+          }
+        } else {
+          currentDescBuffer.write(remainder);
+        }
+      } else if (currentDateIso != null) {
+        // Continuation line of a multi-line Bankwest transaction description
+        final matches = amountRegex.allMatches(line).toList();
+        if (matches.isNotEmpty) {
+          final String textPart = line.substring(0, matches.first.start).trim();
+          if (textPart.isNotEmpty) {
+            currentDescBuffer.write(' $textPart');
+          }
+          for (final m in matches) {
+            final cleanNum =
+                m.group(1)!.replaceAll('\$', '').replaceAll(',', '');
+            final val = double.tryParse(cleanNum);
+            if (val != null) currentAmounts.add(val);
+          }
+        } else {
+          // Stop appending if we hit the legal footer at the bottom of a page
+          if (line.contains('Bankwest, a division of') ||
+              line.contains('Make sure you check the entries')) {
+            flushEntry();
+          } else {
+            currentDescBuffer.write(' $line');
+          }
+        }
+      }
+    }
+
+    flushEntry();
+    return results;
+  }
+
+  String _inferTypeFromKeywords(String upperDesc) {
+    if (upperDesc.contains('DIRECT CREDIT') ||
+        upperDesc.contains('SALARY') ||
+        upperDesc.contains('PAYROLL') ||
+        upperDesc.contains('WAGES') ||
+        upperDesc.contains('REFUND') ||
+        upperDesc.contains('DIVIDEND') ||
+        upperDesc.contains('INTEREST PAID') ||
+        upperDesc.contains('TRANSFER FROM') ||
+        upperDesc.contains('DEPOSIT')) {
+      return 'income';
+    }
+    return 'expense';
+  }
+
+  void _openStatementReviewSheet(List<ParsedStatementItem> items) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF0F172A),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (modalCtx, setModalState) {
+            final int unknownCount = items
+                .where((i) => i.includeInImport && !i.matchedRule)
+                .length;
+            final int selectedCount =
+                items.where((i) => i.includeInImport).length;
+
+            return FractionallySizedBox(
+              heightFactor: 0.92,
+              child: Column(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+                    decoration: const BoxDecoration(
+                      color: Color(0xFF1E293B),
+                      borderRadius:
+                          BorderRadius.vertical(top: Radius.circular(20)),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text(
+                              'Review Statement Items',
+                              style: TextStyle(
+                                fontSize: 18,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.close),
+                              onPressed: () => Navigator.pop(ctx),
+                            ),
+                          ],
+                        ),
+                        Text(
+                          'Found ${items.length} items • $unknownCount new to teach • $selectedCount selected',
+                          style: const TextStyle(
+                            fontSize: 13,
+                            color: Color(0xFF94A3B8),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Expanded(
+                    child: ListView.builder(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+                      itemCount: items.length,
+                      itemBuilder: (listCtx, idx) {
+                        final item = items[idx];
+                        final bool isInc = item.type == 'income';
+
+                        return Opacity(
+                          opacity: item.includeInImport ? 1.0 : 0.45,
+                          child: Container(
+                            margin: const EdgeInsets.only(bottom: 12),
+                            padding: const EdgeInsets.all(14),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF1E293B),
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(
+                                color: !item.includeInImport
+                                    ? const Color(0xFF334155)
+                                    : item.matchedRule
+                                        ? const Color(0xFF10B981)
+                                        : const Color(0xFFF59E0B),
+                              ),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Checkbox(
+                                      value: item.includeInImport,
+                                      activeColor: const Color(0xFF3B82F6),
+                                      onChanged: (val) => setModalState(
+                                        () =>
+                                            item.includeInImport = val ?? true,
+                                      ),
+                                    ),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Row(
+                                            children: [
+                                              Text(
+                                                item.date,
+                                                style: const TextStyle(
+                                                  fontSize: 12,
+                                                  color: Color(0xFF94A3B8),
+                                                ),
+                                              ),
+                                              const SizedBox(width: 8),
+                                              Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                  horizontal: 6,
+                                                  vertical: 2,
+                                                ),
+                                                decoration: BoxDecoration(
+                                                  color: item.matchedRule
+                                                      ? const Color(0xFF064E3B)
+                                                      : const Color(0xFF78350F),
+                                                  borderRadius:
+                                                      BorderRadius.circular(6),
+                                                ),
+                                                child: Text(
+                                                  item.matchedRule
+                                                      ? 'Auto-Matched'
+                                                      : 'New — Explain Once',
+                                                  style: TextStyle(
+                                                    fontSize: 10,
+                                                    fontWeight: FontWeight.bold,
+                                                    color: item.matchedRule
+                                                        ? const Color(
+                                                            0xFF34D399,
+                                                          )
+                                                        : const Color(
+                                                            0xFFFBBF24,
+                                                          ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                          const SizedBox(height: 4),
+                                          Text(
+                                            item.rawDescription,
+                                            style: const TextStyle(
+                                              fontSize: 12,
+                                              color: Color(0xFFCBD5E1),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      '${isInc ? '+' : '-'}${_formatCurrency(item.amount)}',
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 15,
+                                        color: isInc
+                                            ? const Color(0xFF10B981)
+                                            : const Color(0xFFEF4444),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                if (item.includeInImport) ...[
+                                  const Divider(color: Color(0xFF334155)),
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        flex: 3,
+                                        child: TextFormField(
+                                          initialValue: item.cleanName,
+                                          onChanged: (val) =>
+                                              item.cleanName = val.trim(),
+                                          style: const TextStyle(fontSize: 13),
+                                          decoration: InputDecoration(
+                                            labelText: 'What was this for?',
+                                            isDense: true,
+                                            filled: true,
+                                            fillColor: const Color(0xFF0F172A),
+                                            border: OutlineInputBorder(
+                                              borderRadius:
+                                                  BorderRadius.circular(8),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        flex: 2,
+                                        child: DropdownButtonFormField<String>(
+                                          value: item.type,
+                                          isDense: true,
+                                          dropdownColor:
+                                              const Color(0xFF1E293B),
+                                          decoration: InputDecoration(
+                                            labelText: 'Type',
+                                            isDense: true,
+                                            filled: true,
+                                            fillColor: const Color(0xFF0F172A),
+                                            border: OutlineInputBorder(
+                                              borderRadius:
+                                                  BorderRadius.circular(8),
+                                            ),
+                                          ),
+                                          items: const [
+                                            DropdownMenuItem(
+                                              value: 'expense',
+                                              child: Text(
+                                                'Expense',
+                                                style: TextStyle(fontSize: 13),
+                                              ),
+                                            ),
+                                            DropdownMenuItem(
+                                              value: 'income',
+                                              child: Text(
+                                                'Income',
+                                                style: TextStyle(fontSize: 13),
+                                              ),
+                                            ),
+                                          ],
+                                          onChanged: (val) {
+                                            if (val != null) {
+                                              setModalState(() {
+                                                item.type = val;
+                                                if (val == 'expense' &&
+                                                    item.categoryId == null &&
+                                                    _categories.isNotEmpty) {
+                                                  item.categoryId =
+                                                      _categories.first.id;
+                                                }
+                                              });
+                                            }
+                                          },
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  if (item.type == 'expense' &&
+                                      _categories.isNotEmpty) ...[
+                                    const SizedBox(height: 8),
+                                    DropdownButtonFormField<String>(
+                                      value: _categories.any(
+                                              (c) => c.id == item.categoryId)
+                                          ? item.categoryId
+                                          : _categories.first.id,
+                                      isExpanded: true,
+                                      isDense: true,
+                                      dropdownColor: const Color(0xFF1E293B),
+                                      decoration: InputDecoration(
+                                        labelText: 'Budget Envelope',
+                                        isDense: true,
+                                        filled: true,
+                                        fillColor: const Color(0xFF0F172A),
+                                        border: OutlineInputBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(8),
+                                        ),
+                                      ),
+                                      items: _categories.map((c) {
+                                        return DropdownMenuItem<String>(
+                                          value: c.id,
+                                          child: Row(
+                                            children: [
+                                              Container(
+                                                width: 10,
+                                                height: 10,
+                                                decoration: BoxDecoration(
+                                                  color: Color(c.colorValue),
+                                                  shape: BoxShape.circle,
+                                                ),
+                                              ),
+                                              const SizedBox(width: 8),
+                                              Text(
+                                                c.name,
+                                                style: const TextStyle(
+                                                  fontSize: 13,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        );
+                                      }).toList(),
+                                      onChanged: (val) {
+                                        if (val != null) {
+                                          setModalState(
+                                            () => item.categoryId = val,
+                                          );
+                                        }
+                                      },
+                                    ),
+                                  ],
+                                  const SizedBox(height: 6),
+                                  Row(
+                                    children: [
+                                      SizedBox(
+                                        height: 28,
+                                        width: 28,
+                                        child: Checkbox(
+                                          value: item.rememberRule,
+                                          activeColor: const Color(0xFF10B981),
+                                          onChanged: (val) => setModalState(
+                                            () => item.rememberRule =
+                                                val ?? false,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Expanded(
+                                        child: Text(
+                                          'Remember "${item.ruleKeyword}" for future statements',
+                                          style: const TextStyle(
+                                            fontSize: 12,
+                                            color: Color(0xFF94A3B8),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                  Container(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+                    decoration: const BoxDecoration(
+                      color: Color(0xFF1E293B),
+                      border: Border(top: BorderSide(color: Color(0xFF334155))),
+                    ),
+                    child: SizedBox(
+                      width: double.infinity,
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF10B981),
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                        onPressed: () {
+                          final toImport = items
+                              .where((i) => i.includeInImport)
+                              .toList();
+                          if (toImport.isEmpty) {
+                            Navigator.pop(ctx);
+                            return;
+                          }
+
+                          final int nowMs =
+                              DateTime.now().millisecondsSinceEpoch;
+                          int rulesLearned = 0;
+
+                          setState(() {
+                            for (int idx = 0; idx < toImport.length; idx++) {
+                              final item = toImport[idx];
+                              final String noteTitle = item.cleanName.isNotEmpty
+                                  ? item.cleanName
+                                  : item.rawDescription;
+
+                              _transactions.add(
+                                BudgetTransaction(
+                                  id: 'tx_${nowMs}_$idx',
+                                  type: item.type,
+                                  amount: item.amount,
+                                  date: item.date,
+                                  note: noteTitle,
+                                  rawDescription: item.rawDescription,
+                                  categoryId: item.type == 'expense'
+                                      ? item.categoryId
+                                      : null,
+                                  createdAt: nowMs + idx,
+                                ),
+                              );
+
+                              if (item.rememberRule &&
+                                  item.ruleKeyword.isNotEmpty) {
+                                final existingRuleIdx =
+                                    _merchantRules.indexWhere(
+                                  (r) => r.keyword == item.ruleKeyword,
+                                );
+                                final newRule = MerchantRule(
+                                  id: 'rule_${nowMs}_$idx',
+                                  keyword: item.ruleKeyword,
+                                  cleanName: noteTitle,
+                                  type: item.type,
+                                  categoryId: item.type == 'expense'
+                                      ? item.categoryId
+                                      : null,
+                                );
+                                if (existingRuleIdx != -1) {
+                                  _merchantRules[existingRuleIdx] = newRule;
+                                } else {
+                                  _merchantRules.add(newRule);
+                                  rulesLearned++;
+                                }
+                              }
+                            }
+
+                            // Jump active month to the latest transaction imported
+                            toImport.sort((a, b) => b.date.compareTo(a.date));
+                            _activeYearMonth =
+                                toImport.first.date.substring(0, 7);
+                          });
+
+                          _saveData();
+                          Navigator.pop(ctx);
+                          _showSnack(
+                            'Imported ${toImport.length} transactions & learned $rulesLearned new rule(s)!',
+                          );
+                        },
+                        icon: const Icon(Icons.check_circle_outline),
+                        label: Text(
+                          'Import $selectedCount Transactions & Save Rules',
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  // ===========================================================================
+  // RECURRING & MANUAL TRANSACTION MODALS
+  // ===========================================================================
+
   void _applyRecurringToMonth() {
     if (_recurring.isEmpty) {
       _showSnack(
-        'No recurring templates saved yet. Check "Repeat monthly" when adding a transaction.',
+        'No recurring templates saved yet. Check "Save as monthly recurring template" when adding an item.',
       );
       return;
     }
@@ -485,6 +1358,8 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
     }
 
     bool saveAsRecurring = false;
+    bool rememberRuleForFuture = existingTx != null &&
+        existingTx.rawDescription.isNotEmpty;
 
     showModalBottomSheet(
       context: context,
@@ -524,6 +1399,16 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                         ),
                       ],
                     ),
+                    if (existingTx != null &&
+                        existingTx.rawDescription.isNotEmpty) ...[
+                      Text(
+                        'Bank text: ${existingTx.rawDescription}',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: Color(0xFF94A3B8),
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 12),
                     Container(
                       decoration: BoxDecoration(
@@ -729,6 +1614,22 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                           setModalState(() => saveAsRecurring = val ?? false);
                         },
                       ),
+                    if (isEditing && existingTx.rawDescription.isNotEmpty)
+                      CheckboxListTile(
+                        contentPadding: EdgeInsets.zero,
+                        value: rememberRuleForFuture,
+                        activeColor: const Color(0xFF10B981),
+                        title: const Text(
+                          'Update smart rule for future statements',
+                          style: TextStyle(fontSize: 14),
+                        ),
+                        controlAffinity: ListTileControlAffinity.leading,
+                        onChanged: (val) {
+                          setModalState(
+                            () => rememberRuleForFuture = val ?? false,
+                          );
+                        },
+                      ),
                     const SizedBox(height: 12),
                     ElevatedButton(
                       style: ElevatedButton.styleFrom(
@@ -764,11 +1665,34 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                                 amount: amount,
                                 date: selectedDate,
                                 note: note,
+                                rawDescription: existingTx.rawDescription,
                                 categoryId: txType == 'expense'
                                     ? selectedCategoryId
                                     : null,
                                 createdAt: existingTx.createdAt,
                               );
+                            }
+                            if (rememberRuleForFuture &&
+                                existingTx.rawDescription.isNotEmpty) {
+                              final kw = _extractSuggestedKeyword(
+                                existingTx.rawDescription,
+                              );
+                              final rIdx = _merchantRules
+                                  .indexWhere((r) => r.keyword == kw);
+                              final rule = MerchantRule(
+                                id: 'rule_$nowMs',
+                                keyword: kw,
+                                cleanName: note,
+                                type: txType,
+                                categoryId: txType == 'expense'
+                                    ? selectedCategoryId
+                                    : null,
+                              );
+                              if (rIdx != -1) {
+                                _merchantRules[rIdx] = rule;
+                              } else {
+                                _merchantRules.add(rule);
+                              }
                             }
                           } else {
                             _transactions.add(
@@ -860,6 +1784,10 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
     );
   }
 
+  // ===========================================================================
+  // TAB 1: DASHBOARD & SPENDING INSIGHTS
+  // ===========================================================================
+
   Widget _buildDashboardTab() {
     final monthTxs = _getMonthTransactions();
     final double totalIncome = monthTxs
@@ -885,9 +1813,67 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
       overallBarColor = const Color(0xFFF59E0B);
     }
 
+    // Group expenses by merchant/note to show "Where Your Money Went"
+    final Map<String, double> merchantTotals = {};
+    final Map<String, int> merchantCounts = {};
+    for (final tx in monthTxs.where((t) => t.type == 'expense')) {
+      final key = tx.note.trim().isEmpty ? 'Other' : tx.note.trim();
+      merchantTotals[key] = (merchantTotals[key] ?? 0.0) + tx.amount;
+      merchantCounts[key] = (merchantCounts[key] ?? 0) + 1;
+    }
+    final topMerchants = merchantTotals.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
       children: [
+        // Upload Bankwest PDF Banner Button
+        InkWell(
+          borderRadius: BorderRadius.circular(14),
+          onTap: _isParsingPdf ? null : _pickAndParsePdfStatement,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+            decoration: BoxDecoration(
+              gradient: const LinearGradient(
+                colors: [Color(0xFF1D4ED8), Color(0xFF2563EB)],
+              ),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.picture_as_pdf, color: Colors.white, size: 28),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        _isParsingPdf
+                            ? 'Reading Bankwest PDF...'
+                            : 'Upload Bankwest PDF Statement',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 15,
+                          color: Colors.white,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        'Auto-categorizes known merchants & learns new ones (${_merchantRules.length} rules saved)',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: Color(0xFFDBEAFE),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Icon(Icons.upload_file, color: Colors.white),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
         Row(
           children: [
             Expanded(
@@ -1005,6 +1991,74 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
             ],
           ),
         ),
+        if (topMerchants.isNotEmpty) ...[
+          const SizedBox(height: 20),
+          const Text(
+            'Where Your Money Went (Top Merchants)',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: const Color(0xFF1E293B),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: const Color(0xFF334155)),
+            ),
+            child: Column(
+              children: topMerchants.take(6).map((entry) {
+                final int count = merchantCounts[entry.key] ?? 1;
+                final double share =
+                    totalSpent > 0 ? (entry.value / totalSpent) : 0.0;
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Column(
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '${entry.key} (${count}x)',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w600,
+                                fontSize: 13,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          Text(
+                            '${_formatCurrency(entry.value)} (${(share * 100).round()}%)',
+                            style: const TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 13,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 5),
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(999),
+                        child: LinearProgressIndicator(
+                          value: share.clamp(0.0, 1.0),
+                          minHeight: 6,
+                          backgroundColor: const Color(0xFF0F172A),
+                          valueColor: const AlwaysStoppedAnimation<Color>(
+                            Color(0xFF38BDF8),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }).toList(),
+            ),
+          ),
+        ],
         const SizedBox(height: 20),
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -1192,6 +2246,10 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
     );
   }
 
+  // ===========================================================================
+  // TAB 2: HISTORY
+  // ===========================================================================
+
   Widget _buildTransactionsTab() {
     final monthTxs = _getMonthTransactions();
     final filtered = monthTxs.where((t) {
@@ -1201,7 +2259,9 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
       final String catName = t.type == 'income'
           ? 'income'
           : _getCategoryById(t.categoryId).name.toLowerCase();
-      return t.note.toLowerCase().contains(q) || catName.contains(q);
+      return t.note.toLowerCase().contains(q) ||
+          t.rawDescription.toLowerCase().contains(q) ||
+          catName.contains(q);
     }).toList();
 
     return Column(
@@ -1214,7 +2274,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                 controller: _searchController,
                 onChanged: (val) => setState(() => _searchQuery = val.trim()),
                 decoration: InputDecoration(
-                  hintText: 'Search notes or category...',
+                  hintText: 'Search notes, bank text, or category...',
                   prefixIcon: const Icon(Icons.search),
                   suffixIcon: _searchQuery.isNotEmpty
                       ? IconButton(
@@ -1303,6 +2363,20 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                                     fontSize: 15,
                                   ),
                                 ),
+                                if (tx.rawDescription.isNotEmpty &&
+                                    tx.rawDescription.toLowerCase() !=
+                                        tx.note.toLowerCase()) ...[
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    tx.rawDescription,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 11,
+                                      color: Color(0xFF64748B),
+                                    ),
+                                  ),
+                                ],
                                 const SizedBox(height: 4),
                                 Row(
                                   children: [
@@ -1378,6 +2452,10 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
       onSelected: (_) => setState(() => _filterType = value),
     );
   }
+
+  // ===========================================================================
+  // TAB 3: BUDGETS
+  // ===========================================================================
 
   Widget _buildCategoriesTab() {
     return ListView(
@@ -1651,10 +2729,84 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
     );
   }
 
+  // ===========================================================================
+  // TAB 4: DATA, SMART RULES & BACKUPS
+  // ===========================================================================
+
   Widget _buildSettingsTab() {
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
       children: [
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: const Color(0xFF1E293B),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: const Color(0xFF334155)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'Smart Merchant Memory (${_merchantRules.length} Rules)',
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                'Keywords you have taught PocketLedger. When a Bankwest PDF contains these words, it auto-names and categorizes them.',
+                style: TextStyle(fontSize: 13, color: Color(0xFF94A3B8)),
+              ),
+              const SizedBox(height: 12),
+              if (_merchantRules.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 8),
+                  child: Text(
+                    'No rules learned yet. Upload a Bankwest PDF statement on the Dashboard to teach the app!',
+                    style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
+                  ),
+                )
+              else
+                ..._merchantRules.map((rule) {
+                  final bool isInc = rule.type == 'income';
+                  final String catName = isInc
+                      ? 'Income'
+                      : _getCategoryById(rule.categoryId).name;
+                  return ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      '"${rule.keyword}" → ${rule.cleanName}',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 14,
+                      ),
+                    ),
+                    subtitle: Text(
+                      'Category: $catName',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Color(0xFF94A3B8),
+                      ),
+                    ),
+                    trailing: IconButton(
+                      icon: const Icon(
+                        Icons.delete_outline,
+                        color: Color(0xFFEF4444),
+                      ),
+                      onPressed: () {
+                        setState(() => _merchantRules
+                            .removeWhere((item) => item.id == rule.id));
+                        _saveData();
+                      },
+                    ),
+                  );
+                }),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
         Container(
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
@@ -1671,7 +2823,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
               ),
               const SizedBox(height: 6),
               const Text(
-                'All data is stored privately on your Android device. Copy a JSON backup or CSV export to your clipboard anytime.',
+                'All data and learned rules stay offline on your phone. Copy a JSON backup or CSV export anytime.',
                 style: TextStyle(fontSize: 13, color: Color(0xFF94A3B8)),
               ),
               const SizedBox(height: 14),
@@ -1812,7 +2964,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
               ),
               const SizedBox(height: 6),
               const Text(
-                'Permanently erase all transactions and reset categories to defaults.',
+                'Permanently erase all transactions, rules, and reset categories to defaults.',
                 style: TextStyle(fontSize: 13, color: Color(0xFF94A3B8)),
               ),
               const SizedBox(height: 12),
@@ -1836,13 +2988,14 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
       'categories': _categories.map((e) => e.toJson()).toList(),
       'transactions': _transactions.map((e) => e.toJson()).toList(),
       'recurring': _recurring.map((e) => e.toJson()).toList(),
+      'merchantRules': _merchantRules.map((e) => e.toJson()).toList(),
     });
     Clipboard.setData(ClipboardData(text: jsonStr));
-    _showSnack('JSON backup copied to clipboard!');
+    _showSnack('JSON backup (including smart rules) copied to clipboard!');
   }
 
   void _copyCsvExport() {
-    final List<String> rows = ['Date,Type,Category,Description,Amount'];
+    final List<String> rows = ['Date,Type,Category,Description,BankText,Amount'];
     final sorted = List<BudgetTransaction>.from(_transactions)
       ..sort((a, b) => b.date.compareTo(a.date));
     for (final t in sorted) {
@@ -1850,10 +3003,11 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
           t.type == 'income' ? 'Income' : _getCategoryById(t.categoryId).name;
       final String safeCat = '"${catName.replaceAll('"', '""')}"';
       final String safeNote = '"${t.note.replaceAll('"', '""')}"';
+      final String safeRaw = '"${t.rawDescription.replaceAll('"', '""')}"';
       final String signedAmt = t.type == 'income'
           ? t.amount.toStringAsFixed(2)
           : (-t.amount).toStringAsFixed(2);
-      rows.add('${t.date},${t.type},$safeCat,$safeNote,$signedAmt');
+      rows.add('${t.date},${t.type},$safeCat,$safeNote,$safeRaw,$signedAmt');
     }
     Clipboard.setData(ClipboardData(text: rows.join('\n')));
     _showSnack('CSV transactions copied to clipboard!');
@@ -1895,6 +3049,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                 final List<dynamic> catList = parsed['categories'] ?? [];
                 final List<dynamic> txList = parsed['transactions'] ?? [];
                 final List<dynamic> recList = parsed['recurring'] ?? [];
+                final List<dynamic> ruleList = parsed['merchantRules'] ?? [];
 
                 setState(() {
                   _categories = catList
@@ -1909,10 +3064,14 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                       .map((e) => RecurringTemplate.fromJson(
                           Map<String, dynamic>.from(e)))
                       .toList();
+                  _merchantRules = ruleList
+                      .map((e) =>
+                          MerchantRule.fromJson(Map<String, dynamic>.from(e)))
+                      .toList();
                 });
                 _saveData();
                 Navigator.pop(ctx);
-                _showSnack('Backup restored!');
+                _showSnack('Backup & smart rules restored!');
               } catch (e) {
                 _showSnack('Invalid JSON backup format.');
               }
@@ -1931,7 +3090,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
         backgroundColor: const Color(0xFF1E293B),
         title: const Text('Factory Reset All Data?'),
         content: const Text(
-          'This will permanently delete all transactions and restore default budget categories.',
+          'This will permanently delete all transactions, learned merchant rules, and restore default budget categories.',
         ),
         actions: [
           TextButton(
@@ -1949,6 +3108,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                 _categories = _getDefaultCategories();
                 _transactions = [];
                 _recurring = [];
+                _merchantRules = [];
               });
               _saveData();
               _showSnack('All data reset to defaults.');
@@ -2054,3 +3214,10 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
     );
   }
 }
+// === END OF COMPLETE FILE ===
+"""
+
+with open("main.dart", "w") as f:
+    f.write(dart_code)
+
+print("Lines:", len(dart_code.splitlines()))
