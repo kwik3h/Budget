@@ -307,7 +307,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
     });
     await prefs.setString(storageKey, payload);
   }
-  
+
   String _formatCurrency(double value) {
     final bool isNeg = value < 0;
     final double absVal = value.abs();
@@ -653,7 +653,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                         ),
                       ],
                     ),
-                                        const SizedBox(height: 14),
+                    const SizedBox(height: 14),
                     if (txType == 'expense' && _categories.isNotEmpty) ...[
                       InputDecorator(
                         decoration: InputDecoration(
@@ -859,7 +859,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
       ),
     );
   }
-  
+
   Widget _buildDashboardTab() {
     final monthTxs = _getMonthTransactions();
     final double totalIncome = monthTxs
@@ -1153,7 +1153,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
       ],
     );
   }
-  
+
   Widget _buildSummaryCard({
     required String label,
     required String value,
@@ -1415,7 +1415,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                   ),
                 ),
               ),
-                            const SizedBox(height: 12),
+              const SizedBox(height: 12),
               TextField(
                 controller: _catLimitController,
                 keyboardType:
@@ -2054,4 +2054,3 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
     );
   }
 }
-// === END OF COMPLETE FILE ===
