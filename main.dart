@@ -1,4 +1,4 @@
-dart_code = r"""import 'dart:convert';
+import 'dart:convert';
 import 'dart:io' as io;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
