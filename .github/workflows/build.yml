@@ -1,4 +1,4 @@
-name: Build Native Android APK
+name: Build APK & GitHub Pages
 
 on:
   push:
@@ -8,6 +8,12 @@ on:
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
 
 jobs:
   build-apk:
@@ -57,3 +63,52 @@ jobs:
           tag_name: v1.0.${{ github.run_number }}
           name: PocketLedger Android APK (Build #${{ github.run_number }})
           files: PocketLedger.apk
+
+  build-web:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Setup Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Generate Web Project & Build
+        run: |
+          if [ -f "lib/main.dart" ]; then
+            cp lib/main.dart /tmp/user_main.dart
+          elif [ -f "lib/Main.dart" ]; then
+            cp lib/Main.dart /tmp/user_main.dart
+          elif [ -f "main.dart" ]; then
+            cp main.dart /tmp/user_main.dart
+          elif [ -f "Main.dart" ]; then
+            cp Main.dart /tmp/user_main.dart
+          else
+            echo "Error: main.dart not found!"
+            exit 1
+          fi
+
+          mkdir -p /tmp/pocketledger_web
+          cd /tmp/pocketledger_web
+          flutter create --org com.kwik3h --project-name pocketledger --platforms web .
+          flutter pub add shared_preferences file_picker syncfusion_flutter_pdf
+          cp /tmp/user_main.dart lib/main.dart
+          flutter build web --release --base-href "/Budget/"
+
+      - name: Upload Pages Artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: /tmp/pocketledger_web/build/web
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
