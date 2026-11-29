@@ -1,6 +1,7 @@
 dart_code = r"""import 'dart:convert';
-import 'dart:io';
+import 'dart:io' as io;
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -270,7 +271,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
   bool _isLoading = true;
   bool _isParsingPdf = false;
 
-  // 'calendar' or 'paycycle' (15th-to-14th fortnight/cycle anchor option)
+  // 'calendar' or 'paycycle'
   String _periodMode = 'calendar';
   int _payCycleStartDay = 15;
 
@@ -524,12 +525,10 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
     return list;
   }
 
-  // Calculates net unspent rollover from prior months for rollover-enabled categories
   double _getCategoryRollover(BudgetCategory cat) {
     if (!cat.rolloverEnabled || cat.limit <= 0) return 0.0;
     final (start, _) = _getActivePeriodRange();
 
-    // Find earliest transaction or 6 months back to cap historical carry-over cleanly
     final DateTime lookbackStart = DateTime(start.year, start.month - 6, 1);
     double carry = 0.0;
 
@@ -551,7 +550,6 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
               t.date.compareTo(eStr) <= 0)
           .fold(0.0, (sum, t) => sum + t.amount);
 
-      // Carry unspent balance forward, floored at 0 so a bad month doesn't double-penalize indefinitely
       final double leftOver = (cat.limit - spentInMonth).clamp(0.0, cat.limit * 2);
       carry += leftOver;
       cursor = nextMonthStart;
@@ -577,7 +575,6 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
   }
 
   List<DetectedSubscription> _detectSubscriptions() {
-    // Group all expense transactions by normalized merchant note
     final Map<String, List<BudgetTransaction>> byMerchant = {};
     for (final tx in _transactions.where((t) => t.type == 'expense')) {
       final key = tx.note.trim().toLowerCase();
@@ -594,12 +591,10 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
           txs.fold(0.0, (sum, t) => sum + t.amount) / txs.length;
       if (avg <= 0) return;
 
-      // Check amount consistency (within 20% of average)
       final bool similarAmounts =
           txs.every((t) => (t.amount - avg).abs() / avg <= 0.20);
       if (!similarAmounts) return;
 
-      // Compute average days between occurrences
       final dates = txs
           .map((t) => DateTime.tryParse(t.date))
           .whereType<DateTime>()
@@ -677,7 +672,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
   }
 
   // ===========================================================================
-  // BANKWEST PDF STATEMENT IMPORTER & MERCHANT MEMORY ENGINE
+  // BANKWEST PDF STATEMENT IMPORTER & MERCHANT MEMORY ENGINE (WEB + ANDROID SAFE)
   // ===========================================================================
 
   Future<void> _pickAndParsePdfStatement() async {
@@ -693,8 +688,8 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
 
       final pickedFile = result.files.first;
       Uint8List? bytes = pickedFile.bytes;
-      if (bytes == null && pickedFile.path != null) {
-        bytes = await File(pickedFile.path!).readAsBytes();
+      if (bytes == null && !kIsWeb && pickedFile.path != null) {
+        bytes = await io.File(pickedFile.path!).readAsBytes();
       }
 
       if (bytes == null) {
@@ -1085,7 +1080,6 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                           ),
                         ),
                         const SizedBox(height: 10),
-                        // Batch / Bulk Controls Bar
                         Container(
                           padding: const EdgeInsets.all(10),
                           decoration: BoxDecoration(
@@ -1283,7 +1277,6 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                               children: [
                                 Row(
                                   children: [
-                                    // Batch selection checkbox
                                     Tooltip(
                                       message: 'Select for batch action',
                                       child: Checkbox(
@@ -2238,7 +2231,6 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
     final int overallPct =
         totalBudgeted > 0 ? ((totalSpent / totalBudgeted) * 100).round() : 0;
 
-    // Safe to spend per day across remaining days in active period
     final nowDay = DateTime.now();
     final cleanToday = DateTime(nowDay.year, nowDay.month, nowDay.day);
     int daysLeft = 1;
@@ -2378,9 +2370,9 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                   Column(
                     crossAxisAlignment: CrossAxisAlignment.end,
                     children: [
-                      const Text(
-                        'SAFE / DAY ($daysLeftd LEFT)',
-                        style: TextStyle(
+                      Text(
+                        'SAFE / DAY (${daysLeft}d LEFT)',
+                        style: const TextStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.bold,
                           color: Color(0xFF94A3B8),
@@ -3001,7 +2993,6 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
       children: [
-        // Budget Period & Rollover Mode Card
         Container(
           padding: const EdgeInsets.all(14),
           margin: const EdgeInsets.only(bottom: 16),
@@ -3375,17 +3366,18 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
   }
 
   // ===========================================================================
-  // TAB 4: DATA, SMART RULES, FILE BACKUPS & RESTORE
+  // TAB 4: DATA, SMART RULES, FILE BACKUPS & RESTORE (WEB + ANDROID SAFE)
   // ===========================================================================
 
   Future<String?> _writeBackupFileToDevice(
     String fileName,
     String content,
   ) async {
+    if (kIsWeb) return null;
     try {
       String? dirPath = await FilePicker.platform.getDirectoryPath();
       if (dirPath == null || dirPath.isEmpty) {
-        final fallback = Directory('/storage/emulated/0/Download');
+        final fallback = io.Directory('/storage/emulated/0/Download');
         if (await fallback.exists()) {
           dirPath = fallback.path;
         }
@@ -3393,7 +3385,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
       if (dirPath == null || dirPath.isEmpty) return null;
 
       final fullPath = '$dirPath/$fileName';
-      final file = File(fullPath);
+      final file = io.File(fullPath);
       await file.writeAsString(content);
       return fullPath;
     } catch (e) {
@@ -3402,8 +3394,13 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
   }
 
   Future<void> _exportJsonFileToStorage() async {
-    final stamp = _todayString().replaceAll('-', '');
     final jsonStr = _buildFullBackupJson();
+    if (kIsWeb) {
+      Clipboard.setData(ClipboardData(text: jsonStr));
+      _showSnack('Web mode: Full JSON backup copied to clipboard!');
+      return;
+    }
+    final stamp = _todayString().replaceAll('-', '');
     final savedPath = await _writeBackupFileToDevice(
       'pocketledger_backup_$stamp.json',
       jsonStr,
@@ -3417,8 +3414,13 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
   }
 
   Future<void> _exportCsvFileToStorage() async {
-    final stamp = _todayString().replaceAll('-', '');
     final csvStr = _buildCsvString();
+    if (kIsWeb) {
+      Clipboard.setData(ClipboardData(text: csvStr));
+      _showSnack('Web mode: Full CSV export copied to clipboard!');
+      return;
+    }
+    final stamp = _todayString().replaceAll('-', '');
     final savedPath = await _writeBackupFileToDevice(
       'pocketledger_export_$stamp.csv',
       csvStr,
@@ -3444,8 +3446,8 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
       String? rawJson;
       if (picked.bytes != null) {
         rawJson = utf8.decode(picked.bytes!);
-      } else if (picked.path != null) {
-        rawJson = await File(picked.path!).readAsString();
+      } else if (!kIsWeb && picked.path != null) {
+        rawJson = await io.File(picked.path!).readAsString();
       }
       if (rawJson == null || rawJson.trim().isEmpty) {
         _showSnack('Could not read backup file.');
@@ -3591,7 +3593,11 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                 ),
                 onPressed: _exportJsonFileToStorage,
                 icon: const Icon(Icons.save_alt, size: 18),
-                label: const Text('Save JSON Backup File to Phone'),
+                label: Text(
+                  kIsWeb
+                      ? 'Copy JSON Backup to Clipboard'
+                      : 'Save JSON Backup File to Phone',
+                ),
               ),
               const SizedBox(height: 10),
               OutlinedButton.icon(
@@ -3602,7 +3608,11 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                 ),
                 onPressed: _exportCsvFileToStorage,
                 icon: const Icon(Icons.file_download_outlined, size: 18),
-                label: const Text('Save CSV Export File to Phone'),
+                label: Text(
+                  kIsWeb
+                      ? 'Copy CSV Export to Clipboard'
+                      : 'Save CSV Export File to Phone',
+                ),
               ),
               const SizedBox(height: 10),
               OutlinedButton.icon(
@@ -3975,3 +3985,5 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
     );
   }
 }
+
+print("File generated successfully.")
