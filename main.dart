@@ -49,12 +49,14 @@ class BudgetCategory {
   String name;
   double limit;
   int colorValue;
+  bool rolloverEnabled;
 
   BudgetCategory({
     required this.id,
     required this.name,
     required this.limit,
     required this.colorValue,
+    this.rolloverEnabled = false,
   });
 
   Map<String, dynamic> toJson() => {
@@ -62,6 +64,7 @@ class BudgetCategory {
         'name': name,
         'limit': limit,
         'colorValue': colorValue,
+        'rolloverEnabled': rolloverEnabled,
       };
 
   factory BudgetCategory.fromJson(Map<String, dynamic> json) {
@@ -70,6 +73,7 @@ class BudgetCategory {
       name: json['name']?.toString() ?? 'Category',
       limit: (json['limit'] as num?)?.toDouble() ?? 0.0,
       colorValue: (json['colorValue'] as num?)?.toInt() ?? 0xFF3B82F6,
+      rolloverEnabled: json['rolloverEnabled'] == true,
     );
   }
 }
@@ -160,6 +164,7 @@ class MerchantRule {
   String cleanName; // Friendly display name (e.g., "Coles", "Ampol Fuel")
   String type; // 'expense' or 'income'
   String? categoryId;
+  bool ignoreTransfer;
 
   MerchantRule({
     required this.id,
@@ -167,6 +172,7 @@ class MerchantRule {
     required this.cleanName,
     required this.type,
     this.categoryId,
+    this.ignoreTransfer = false,
   });
 
   Map<String, dynamic> toJson() => {
@@ -175,6 +181,7 @@ class MerchantRule {
         'cleanName': cleanName,
         'type': type,
         'categoryId': categoryId,
+        'ignoreTransfer': ignoreTransfer,
       };
 
   factory MerchantRule.fromJson(Map<String, dynamic> json) {
@@ -184,6 +191,7 @@ class MerchantRule {
       cleanName: json['cleanName']?.toString() ?? '',
       type: json['type']?.toString() ?? 'expense',
       categoryId: json['categoryId']?.toString(),
+      ignoreTransfer: json['ignoreTransfer'] == true,
     );
   }
 }
@@ -199,6 +207,7 @@ class ParsedStatementItem {
   bool rememberRule;
   String ruleKeyword;
   bool includeInImport;
+  bool selectedForBatch;
 
   ParsedStatementItem({
     required this.date,
@@ -211,6 +220,23 @@ class ParsedStatementItem {
     this.rememberRule = true,
     required this.ruleKeyword,
     this.includeInImport = true,
+    this.selectedForBatch = false,
+  });
+}
+
+class DetectedSubscription {
+  final String merchantName;
+  final double averageAmount;
+  final int occurrences;
+  final String cadence;
+  final String lastDate;
+
+  DetectedSubscription({
+    required this.merchantName,
+    required this.averageAmount,
+    required this.occurrences,
+    required this.cadence,
+    required this.lastDate,
   });
 }
 
@@ -222,8 +248,9 @@ class BudgetHomeScreen extends StatefulWidget {
 }
 
 class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
-  static const String storageKey = 'pocketledger_native_v2';
-  static const String legacyStorageKey = 'pocketledger_native_v1';
+  static const String storageKey = 'pocketledger_native_v3';
+  static const String legacyStorageKeyV2 = 'pocketledger_native_v2';
+  static const String legacyStorageKeyV1 = 'pocketledger_native_v1';
 
   static const List<int> paletteColors = [
     0xFF10B981,
@@ -243,6 +270,10 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
   bool _isLoading = true;
   bool _isParsingPdf = false;
 
+  // 'calendar' or 'paycycle' (15th-to-14th fortnight/cycle anchor option)
+  String _periodMode = 'calendar';
+  int _payCycleStartDay = 15;
+
   List<BudgetCategory> _categories = [];
   List<BudgetTransaction> _transactions = [];
   List<RecurringTemplate> _recurring = [];
@@ -256,6 +287,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
   final TextEditingController _catNameController = TextEditingController();
   final TextEditingController _catLimitController = TextEditingController();
   int _selectedCatColor = paletteColors[0];
+  bool _selectedCatRollover = false;
 
   @override
   void initState() {
@@ -281,42 +313,49 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
         name: 'Groceries',
         limit: 800.0,
         colorValue: 0xFF10B981,
+        rolloverEnabled: true,
       ),
       BudgetCategory(
         id: 'cat_bills',
         name: 'Utilities & Bills',
         limit: 450.0,
         colorValue: 0xFF3B82F6,
+        rolloverEnabled: false,
       ),
       BudgetCategory(
         id: 'cat_transport',
         name: 'Fuel & Transport',
         limit: 300.0,
         colorValue: 0xFFF59E0B,
+        rolloverEnabled: false,
       ),
       BudgetCategory(
         id: 'cat_kids',
         name: 'Family & Kids',
         limit: 400.0,
         colorValue: 0xFF8B5CF6,
+        rolloverEnabled: true,
       ),
       BudgetCategory(
         id: 'cat_dining',
         name: 'Dining & Takeaway',
         limit: 200.0,
         colorValue: 0xFFEC4899,
+        rolloverEnabled: false,
       ),
       BudgetCategory(
         id: 'cat_investing',
         name: 'Investing & Savings',
         limit: 500.0,
         colorValue: 0xFF06B6D4,
+        rolloverEnabled: false,
       ),
       BudgetCategory(
         id: 'cat_misc',
         name: 'Discretionary / Misc',
         limit: 250.0,
         colorValue: 0xFF64748B,
+        rolloverEnabled: false,
       ),
     ];
   }
@@ -325,7 +364,8 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
     try {
       final prefs = await SharedPreferences.getInstance();
       String? raw = prefs.getString(storageKey);
-      raw ??= prefs.getString(legacyStorageKey);
+      raw ??= prefs.getString(legacyStorageKeyV2);
+      raw ??= prefs.getString(legacyStorageKeyV1);
 
       if (raw == null || raw.isEmpty) {
         setState(() {
@@ -344,6 +384,9 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
       final List<dynamic> txList = decoded['transactions'] ?? [];
       final List<dynamic> recList = decoded['recurring'] ?? [];
       final List<dynamic> ruleList = decoded['merchantRules'] ?? [];
+      final String savedMode = decoded['periodMode']?.toString() ?? 'calendar';
+      final int savedCycleDay =
+          (decoded['payCycleStartDay'] as num?)?.toInt() ?? 15;
 
       setState(() {
         _categories = catList
@@ -363,6 +406,8 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
         _merchantRules = ruleList
             .map((e) => MerchantRule.fromJson(Map<String, dynamic>.from(e)))
             .toList();
+        _periodMode = (savedMode == 'paycycle') ? 'paycycle' : 'calendar';
+        _payCycleStartDay = savedCycleDay.clamp(1, 28);
         _isLoading = false;
       });
     } catch (e) {
@@ -383,6 +428,8 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
       'transactions': _transactions.map((e) => e.toJson()).toList(),
       'recurring': _recurring.map((e) => e.toJson()).toList(),
       'merchantRules': _merchantRules.map((e) => e.toJson()).toList(),
+      'periodMode': _periodMode,
+      'payCycleStartDay': _payCycleStartDay,
     });
     await prefs.setString(storageKey, payload);
   }
@@ -399,11 +446,30 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
     return '${isNeg ? '-' : ''}\$$intPart.${parts[1]}';
   }
 
-  String _formatYearMonthLabel(String ym) {
-    final parts = ym.split('-');
-    if (parts.length != 2) return ym;
+  String _isoDate(DateTime d) {
+    return '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+  }
+
+  (DateTime start, DateTime end) _getActivePeriodRange() {
+    final parts = _activeYearMonth.split('-');
     final int year = int.tryParse(parts[0]) ?? 2026;
     final int month = int.tryParse(parts[1]) ?? 1;
+
+    if (_periodMode == 'paycycle') {
+      final start = DateTime(year, month, _payCycleStartDay.clamp(1, 28));
+      final nextMonthStart =
+          DateTime(year, month + 1, _payCycleStartDay.clamp(1, 28));
+      final end = nextMonthStart.subtract(const Duration(days: 1));
+      return (start, end);
+    }
+
+    final start = DateTime(year, month, 1);
+    final end = DateTime(year, month + 1, 0);
+    return (start, end);
+  }
+
+  String _formatActivePeriodLabel() {
+    final (start, end) = _getActivePeriodRange();
     const months = [
       'Jan',
       'Feb',
@@ -418,8 +484,10 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
       'Nov',
       'Dec'
     ];
-    final String mName = months[(month - 1).clamp(0, 11)];
-    return '$mName $year';
+    if (_periodMode == 'paycycle') {
+      return '${start.day} ${months[start.month - 1]} – ${end.day} ${months[end.month - 1]}';
+    }
+    return '${months[start.month - 1]} ${start.year}';
   }
 
   void _shiftMonth(int delta) {
@@ -434,20 +502,146 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
   }
 
   String _todayString() {
-    final now = DateTime.now();
-    return '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+    return _isoDate(DateTime.now());
   }
 
-  List<BudgetTransaction> _getMonthTransactions() {
-    final list = _transactions
-        .where((t) => t.date.startsWith(_activeYearMonth))
-        .toList();
+  bool _isDateInActivePeriod(String dateStr) {
+    final parsed = DateTime.tryParse(dateStr);
+    if (parsed == null) return dateStr.startsWith(_activeYearMonth);
+    final dayOnly = DateTime(parsed.year, parsed.month, parsed.day);
+    final (start, end) = _getActivePeriodRange();
+    return !dayOnly.isBefore(start) && !dayOnly.isAfter(end);
+  }
+
+  List<BudgetTransaction> _getPeriodTransactions() {
+    final list =
+        _transactions.where((t) => _isDateInActivePeriod(t.date)).toList();
     list.sort((a, b) {
       final int cmp = b.date.compareTo(a.date);
       if (cmp != 0) return cmp;
       return b.createdAt.compareTo(a.createdAt);
     });
     return list;
+  }
+
+  // Calculates net unspent rollover from prior months for rollover-enabled categories
+  double _getCategoryRollover(BudgetCategory cat) {
+    if (!cat.rolloverEnabled || cat.limit <= 0) return 0.0;
+    final (start, _) = _getActivePeriodRange();
+
+    // Find earliest transaction or 6 months back to cap historical carry-over cleanly
+    final DateTime lookbackStart = DateTime(start.year, start.month - 6, 1);
+    double carry = 0.0;
+
+    DateTime cursor = lookbackStart;
+    while (true) {
+      final monthEnd = DateTime(cursor.year, cursor.month + 1, 0);
+      final nextMonthStart = DateTime(cursor.year, cursor.month + 1, 1);
+      if (!nextMonthStart.isBefore(DateTime(start.year, start.month, 1))) {
+        break;
+      }
+
+      final String sStr = _isoDate(cursor);
+      final String eStr = _isoDate(monthEnd);
+      final double spentInMonth = _transactions
+          .where((t) =>
+              t.type == 'expense' &&
+              t.categoryId == cat.id &&
+              t.date.compareTo(sStr) >= 0 &&
+              t.date.compareTo(eStr) <= 0)
+          .fold(0.0, (sum, t) => sum + t.amount);
+
+      // Carry unspent balance forward, floored at 0 so a bad month doesn't double-penalize indefinitely
+      final double leftOver = (cat.limit - spentInMonth).clamp(0.0, cat.limit * 2);
+      carry += leftOver;
+      cursor = nextMonthStart;
+    }
+
+    return carry;
+  }
+
+  double _getPreviousMonthCategorySpend(String categoryId) {
+    final (start, _) = _getActivePeriodRange();
+    final prevStart = DateTime(start.year, start.month - 1, 1);
+    final prevEnd = DateTime(start.year, start.month, 0);
+    final String sStr = _isoDate(prevStart);
+    final String eStr = _isoDate(prevEnd);
+
+    return _transactions
+        .where((t) =>
+            t.type == 'expense' &&
+            t.categoryId == categoryId &&
+            t.date.compareTo(sStr) >= 0 &&
+            t.date.compareTo(eStr) <= 0)
+        .fold(0.0, (sum, t) => sum + t.amount);
+  }
+
+  List<DetectedSubscription> _detectSubscriptions() {
+    // Group all expense transactions by normalized merchant note
+    final Map<String, List<BudgetTransaction>> byMerchant = {};
+    for (final tx in _transactions.where((t) => t.type == 'expense')) {
+      final key = tx.note.trim().toLowerCase();
+      if (key.isEmpty) continue;
+      byMerchant.putIfAbsent(key, () => []).add(tx);
+    }
+
+    final List<DetectedSubscription> found = [];
+    byMerchant.forEach((key, txs) {
+      if (txs.length < 2) return;
+      txs.sort((a, b) => a.date.compareTo(b.date));
+
+      final double avg =
+          txs.fold(0.0, (sum, t) => sum + t.amount) / txs.length;
+      if (avg <= 0) return;
+
+      // Check amount consistency (within 20% of average)
+      final bool similarAmounts =
+          txs.every((t) => (t.amount - avg).abs() / avg <= 0.20);
+      if (!similarAmounts) return;
+
+      // Compute average days between occurrences
+      final dates = txs
+          .map((t) => DateTime.tryParse(t.date))
+          .whereType<DateTime>()
+          .toList();
+      if (dates.length < 2) return;
+
+      int totalDays = 0;
+      int gaps = 0;
+      for (int i = 1; i < dates.length; i++) {
+        final diff = dates[i].difference(dates[i - 1]).inDays.abs();
+        if (diff > 0) {
+          totalDays += diff;
+          gaps++;
+        }
+      }
+      if (gaps == 0) return;
+
+      final double avgGap = totalDays / gaps;
+      String? cadence;
+      if (avgGap >= 5 && avgGap <= 9) {
+        cadence = 'Weekly';
+      } else if (avgGap >= 12 && avgGap <= 17) {
+        cadence = 'Fortnightly';
+      } else if (avgGap >= 25 && avgGap <= 36) {
+        cadence = 'Monthly';
+      }
+
+      if (cadence != null) {
+        found.add(
+          DetectedSubscription(
+            merchantName: txs.last.note,
+            averageAmount: avg,
+            occurrences: txs.length,
+            cadence: cadence,
+            lastDate: txs.last.date,
+          ),
+        );
+      }
+    });
+
+    found.sort((a, b) => b.averageAmount.compareTo(a.averageAmount));
+    return found;
   }
 
   BudgetCategory _getCategoryById(String? id) {
@@ -535,16 +729,15 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
 
   String _extractSuggestedKeyword(String rawDesc) {
     String cleaned = rawDesc.toUpperCase();
-    // Strip common Australian bank noise prefixes/suffixes
     cleaned = cleaned.replaceAll(
       RegExp(
         r'\b(VISA PURCHASE|EFTPOS PURCHASE|DIRECT DEBIT|DIRECT CREDIT|IB BPAY|IB PAYMENT|OSKO PAYMENT|PAYID|TRANSFER TO|TRANSFER FROM|AUTHORISATION ONLY|CARD \d+|VALUE DATE:? \d{2}/\d{2}/\d{2,4}|\d{2}:\d{2}(AM|PM)?)\b',
       ),
       ' ',
     );
-    // Remove long reference numbers and standalone dates
     cleaned = cleaned.replaceAll(RegExp(r'\b\d{4,}\b'), ' ');
-    cleaned = cleaned.replaceAll(RegExp(r'\b\d{1,2}[/-]\d{1,2}([/-]\d{2,4})?\b'), ' ');
+    cleaned =
+        cleaned.replaceAll(RegExp(r'\b\d{1,2}[/-]\d{1,2}([/-]\d{2,4})?\b'), ' ');
     cleaned = cleaned.replaceAll(RegExp(r'\s+'), ' ').trim();
 
     if (cleaned.isEmpty) return rawDesc.trim().toUpperCase();
@@ -564,7 +757,6 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
 
   MerchantRule? _matchMerchantRule(String rawDesc) {
     final upper = rawDesc.toUpperCase();
-    // Prefer longer, more specific keyword matches first
     final sortedRules = List<MerchantRule>.from(_merchantRules)
       ..sort((a, b) => b.keyword.length.compareTo(a.keyword.length));
     for (final rule in sortedRules) {
@@ -583,7 +775,6 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
         .where((l) => l.isNotEmpty)
         .toList();
 
-    // Detect statement year fallback from period headers (e.g. "Period 14 Mar 26 - 13 Apr 26" or "2026")
     int fallbackYear = DateTime.now().year;
     final yearMatch = RegExp(r'\b(202\d)\b').firstMatch(rawText);
     if (yearMatch != null) {
@@ -605,7 +796,6 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
       'DEC': 12,
     };
 
-    // Bankwest formats: "14 MAR 26 ..." or "14 Mar 2026 ..." or "14/03/2026 ..." or "14/03 ..."
     final RegExp bwTextDateRegex = RegExp(
       r'^(\d{1,2})\s+(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(?:\s+(\d{2,4}))?\b\s*(.*)$',
       caseSensitive: false,
@@ -628,10 +818,10 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
         return;
       }
 
-      String desc = currentDescBuffer.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
+      String desc =
+          currentDescBuffer.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
       final String upperDesc = desc.toUpperCase();
 
-      // Skip opening/closing balance lines and pending authorisations
       if (upperDesc.contains('OPENING BALANCE') ||
           upperDesc.contains('CLOSING BALANCE') ||
           upperDesc.contains('BROUGHT FORWARD') ||
@@ -658,8 +848,8 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
       String txType = 'expense';
 
       if (currentAmounts.length >= 2) {
-        // Bankwest row usually ends with [Transaction Amount, Running Balance]
-        final double candidateAmount = currentAmounts[currentAmounts.length - 2].abs();
+        final double candidateAmount =
+            currentAmounts[currentAmounts.length - 2].abs();
         final double newBalance = currentAmounts.last;
         txAmount = candidateAmount;
 
@@ -701,13 +891,14 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
           catId = _categories.isNotEmpty ? _categories.first.id : null;
         }
 
-        // Check if an identical transaction (same date, amount, and raw description) is already saved
         final bool alreadyImported = _transactions.any(
           (t) =>
               t.date == currentDateIso &&
               (t.amount - txAmount).abs() < 0.01 &&
               (t.rawDescription == desc || t.note == cleanTitle),
         );
+
+        final bool isIgnoredTransfer = matched?.ignoreTransfer == true;
 
         results.add(
           ParsedStatementItem(
@@ -718,9 +909,10 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
             amount: txAmount,
             categoryId: finalType == 'expense' ? catId : null,
             matchedRule: matched != null,
-            rememberRule: matched == null, // Pre-checked for new unknown merchants
+            rememberRule: matched == null,
             ruleKeyword: matched?.keyword ?? suggestedKw,
-            includeInImport: !alreadyImported,
+            includeInImport: !alreadyImported && !isIgnoredTransfer,
+            selectedForBatch: false,
           ),
         );
       }
@@ -731,7 +923,6 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
     }
 
     for (final line in lines) {
-      // Skip obvious page headers/footers
       if (line.startsWith('Page ') ||
           line.startsWith('BSB Number') ||
           line.startsWith('Account Number') ||
@@ -792,7 +983,6 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
           currentDescBuffer.write(remainder);
         }
       } else if (currentDateIso != null) {
-        // Continuation line of a multi-line Bankwest transaction description
         final matches = amountRegex.allMatches(line).toList();
         if (matches.isNotEmpty) {
           final String textPart = line.substring(0, matches.first.start).trim();
@@ -806,7 +996,6 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
             if (val != null) currentAmounts.add(val);
           }
         } else {
-          // Stop appending if we hit the legal footer at the bottom of a page
           if (line.contains('Bankwest, a division of') ||
               line.contains('Make sure you check the entries')) {
             flushEntry();
@@ -837,6 +1026,9 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
   }
 
   void _openStatementReviewSheet(List<ParsedStatementItem> items) {
+    String batchCategoryId =
+        _categories.isNotEmpty ? _categories.first.id : '';
+
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -852,9 +1044,11 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                 .length;
             final int selectedCount =
                 items.where((i) => i.includeInImport).length;
+            final int batchCheckedCount =
+                items.where((i) => i.selectedForBatch).length;
 
             return FractionallySizedBox(
-              heightFactor: 0.92,
+              heightFactor: 0.94,
               child: Column(
                 children: [
                   Container(
@@ -884,10 +1078,175 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                           ],
                         ),
                         Text(
-                          'Found ${items.length} items • $unknownCount new to teach • $selectedCount selected',
+                          'Found ${items.length} items • $unknownCount new to teach • $selectedCount to import',
                           style: const TextStyle(
                             fontSize: 13,
                             color: Color(0xFF94A3B8),
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        // Batch / Bulk Controls Bar
+                        Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF0F172A),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: const Color(0xFF334155)),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Text(
+                                    'Batch Select: $batchCheckedCount ticked',
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.bold,
+                                      color: Color(0xFF38BDF8),
+                                    ),
+                                  ),
+                                  Row(
+                                    children: [
+                                      InkWell(
+                                        onTap: () => setModalState(() {
+                                          for (final i in items) {
+                                            i.selectedForBatch = true;
+                                          }
+                                        }),
+                                        child: const Text(
+                                          'Select All',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: Color(0xFF93C5FD),
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 12),
+                                      InkWell(
+                                        onTap: () => setModalState(() {
+                                          for (final i in items) {
+                                            i.selectedForBatch = false;
+                                          }
+                                        }),
+                                        child: const Text(
+                                          'Clear',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: Color(0xFF94A3B8),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                              if (batchCheckedCount > 0) ...[
+                                const SizedBox(height: 8),
+                                Row(
+                                  children: [
+                                    if (_categories.isNotEmpty)
+                                      Expanded(
+                                        child: DropdownButtonFormField<String>(
+                                          value: _categories.any(
+                                                  (c) => c.id == batchCategoryId)
+                                              ? batchCategoryId
+                                              : _categories.first.id,
+                                          isDense: true,
+                                          dropdownColor:
+                                              const Color(0xFF1E293B),
+                                          decoration: InputDecoration(
+                                            isDense: true,
+                                            contentPadding:
+                                                const EdgeInsets.symmetric(
+                                              horizontal: 10,
+                                              vertical: 6,
+                                            ),
+                                            filled: true,
+                                            fillColor: const Color(0xFF1E293B),
+                                            border: OutlineInputBorder(
+                                              borderRadius:
+                                                  BorderRadius.circular(8),
+                                            ),
+                                          ),
+                                          items: _categories
+                                              .map(
+                                                (c) => DropdownMenuItem(
+                                                  value: c.id,
+                                                  child: Text(
+                                                    c.name,
+                                                    style: const TextStyle(
+                                                        fontSize: 12),
+                                                  ),
+                                                ),
+                                              )
+                                              .toList(),
+                                          onChanged: (val) {
+                                            if (val != null) {
+                                              setModalState(
+                                                () => batchCategoryId = val,
+                                              );
+                                            }
+                                          },
+                                        ),
+                                      ),
+                                    const SizedBox(width: 8),
+                                    ElevatedButton(
+                                      style: ElevatedButton.styleFrom(
+                                        backgroundColor: const Color(0xFF3B82F6),
+                                        foregroundColor: Colors.white,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 8,
+                                        ),
+                                      ),
+                                      onPressed: () {
+                                        setModalState(() {
+                                          for (final i in items) {
+                                            if (i.selectedForBatch) {
+                                              i.type = 'expense';
+                                              i.categoryId = batchCategoryId;
+                                              i.includeInImport = true;
+                                            }
+                                          }
+                                        });
+                                      },
+                                      child: const Text(
+                                        'Set Env',
+                                        style: TextStyle(fontSize: 12),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 6),
+                                    ElevatedButton(
+                                      style: ElevatedButton.styleFrom(
+                                        backgroundColor: const Color(0xFF475569),
+                                        foregroundColor: Colors.white,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 8,
+                                        ),
+                                      ),
+                                      onPressed: () {
+                                        setModalState(() {
+                                          for (final i in items) {
+                                            if (i.selectedForBatch) {
+                                              i.includeInImport = false;
+                                              i.rememberRule = false;
+                                            }
+                                          }
+                                        });
+                                      },
+                                      child: const Text(
+                                        'Skip',
+                                        style: TextStyle(fontSize: 12),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ],
                           ),
                         ),
                       ],
@@ -910,11 +1269,13 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                               color: const Color(0xFF1E293B),
                               borderRadius: BorderRadius.circular(14),
                               border: Border.all(
-                                color: !item.includeInImport
-                                    ? const Color(0xFF334155)
-                                    : item.matchedRule
-                                        ? const Color(0xFF10B981)
-                                        : const Color(0xFFF59E0B),
+                                color: item.selectedForBatch
+                                    ? const Color(0xFF38BDF8)
+                                    : !item.includeInImport
+                                        ? const Color(0xFF334155)
+                                        : item.matchedRule
+                                            ? const Color(0xFF10B981)
+                                            : const Color(0xFFF59E0B),
                               ),
                             ),
                             child: Column(
@@ -922,12 +1283,16 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                               children: [
                                 Row(
                                   children: [
-                                    Checkbox(
-                                      value: item.includeInImport,
-                                      activeColor: const Color(0xFF3B82F6),
-                                      onChanged: (val) => setModalState(
-                                        () =>
-                                            item.includeInImport = val ?? true,
+                                    // Batch selection checkbox
+                                    Tooltip(
+                                      message: 'Select for batch action',
+                                      child: Checkbox(
+                                        value: item.selectedForBatch,
+                                        activeColor: const Color(0xFF38BDF8),
+                                        onChanged: (val) => setModalState(
+                                          () => item.selectedForBatch =
+                                              val ?? false,
+                                        ),
                                       ),
                                     ),
                                     Expanded(
@@ -989,15 +1354,38 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                                       ),
                                     ),
                                     const SizedBox(width: 8),
-                                    Text(
-                                      '${isInc ? '+' : '-'}${_formatCurrency(item.amount)}',
-                                      style: TextStyle(
-                                        fontWeight: FontWeight.bold,
-                                        fontSize: 15,
-                                        color: isInc
-                                            ? const Color(0xFF10B981)
-                                            : const Color(0xFFEF4444),
-                                      ),
+                                    Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.end,
+                                      children: [
+                                        Text(
+                                          '${isInc ? '+' : '-'}${_formatCurrency(item.amount)}',
+                                          style: TextStyle(
+                                            fontWeight: FontWeight.bold,
+                                            fontSize: 15,
+                                            color: isInc
+                                                ? const Color(0xFF10B981)
+                                                : const Color(0xFFEF4444),
+                                          ),
+                                        ),
+                                        InkWell(
+                                          onTap: () => setModalState(
+                                            () => item.includeInImport =
+                                                !item.includeInImport,
+                                          ),
+                                          child: Text(
+                                            item.includeInImport
+                                                ? 'Included (Skip)'
+                                                : 'Skipped (Include)',
+                                            style: TextStyle(
+                                              fontSize: 10,
+                                              color: item.includeInImport
+                                                  ? const Color(0xFF94A3B8)
+                                                  : const Color(0xFFFBBF24),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
                                     ),
                                   ],
                                 ),
@@ -1185,10 +1573,12 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                           final toImport = items
                               .where((i) => i.includeInImport)
                               .toList();
-                          if (toImport.isEmpty) {
-                            Navigator.pop(ctx);
-                            return;
-                          }
+                          final skippedWithRule = items
+                              .where((i) =>
+                                  !i.includeInImport &&
+                                  i.rememberRule &&
+                                  i.ruleKeyword.isNotEmpty)
+                              .toList();
 
                           final int nowMs =
                               DateTime.now().millisecondsSinceEpoch;
@@ -1230,6 +1620,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                                   categoryId: item.type == 'expense'
                                       ? item.categoryId
                                       : null,
+                                  ignoreTransfer: false,
                                 );
                                 if (existingRuleIdx != -1) {
                                   _merchantRules[existingRuleIdx] = newRule;
@@ -1240,16 +1631,41 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                               }
                             }
 
-                            // Jump active month to the latest transaction imported
-                            toImport.sort((a, b) => b.date.compareTo(a.date));
-                            _activeYearMonth =
-                                toImport.first.date.substring(0, 7);
+                            for (int idx = 0;
+                                idx < skippedWithRule.length;
+                                idx++) {
+                              final item = skippedWithRule[idx];
+                              final existingRuleIdx =
+                                  _merchantRules.indexWhere(
+                                (r) => r.keyword == item.ruleKeyword,
+                              );
+                              final ignoreRule = MerchantRule(
+                                id: 'rule_ign_${nowMs}_$idx',
+                                keyword: item.ruleKeyword,
+                                cleanName: 'Ignored Transfer',
+                                type: item.type,
+                                categoryId: null,
+                                ignoreTransfer: true,
+                              );
+                              if (existingRuleIdx != -1) {
+                                _merchantRules[existingRuleIdx] = ignoreRule;
+                              } else {
+                                _merchantRules.add(ignoreRule);
+                                rulesLearned++;
+                              }
+                            }
+
+                            if (toImport.isNotEmpty) {
+                              toImport.sort((a, b) => b.date.compareTo(a.date));
+                              _activeYearMonth =
+                                  toImport.first.date.substring(0, 7);
+                            }
                           });
 
                           _saveData();
                           Navigator.pop(ctx);
                           _showSnack(
-                            'Imported ${toImport.length} transactions & learned $rulesLearned new rule(s)!',
+                            'Imported ${toImport.length} items & saved $rulesLearned rule(s)!',
                           );
                         },
                         icon: const Icon(Icons.check_circle_outline),
@@ -1284,13 +1700,16 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
       return;
     }
 
+    final (periodStart, _) = _getActivePeriodRange();
+    final String dateStr = _isoDate(periodStart);
+
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: const Color(0xFF1E293B),
         title: const Text('Load Recurring Items'),
         content: Text(
-          'Add ${_recurring.length} recurring transaction(s) into ${_formatYearMonthLabel(_activeYearMonth)}?',
+          'Add ${_recurring.length} recurring transaction(s) starting $dateStr for ${_formatActivePeriodLabel()}?',
         ),
         actions: [
           TextButton(
@@ -1305,7 +1724,6 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
             onPressed: () {
               Navigator.pop(ctx);
               final int nowMs = DateTime.now().millisecondsSinceEpoch;
-              final String dateStr = '$_activeYearMonth-01';
               setState(() {
                 for (int i = 0; i < _recurring.length; i++) {
                   final r = _recurring[i];
@@ -1345,9 +1763,15 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
       text: existingTx?.note ?? '',
     );
 
+    final (periodStart, periodEnd) = _getActivePeriodRange();
     final String today = _todayString();
-    String selectedDate = existingTx?.date ??
-        (today.startsWith(_activeYearMonth) ? today : '$_activeYearMonth-01');
+    final DateTime nowDay = DateTime.now();
+    final DateTime cleanNow = DateTime(nowDay.year, nowDay.month, nowDay.day);
+    final bool todayInPeriod =
+        !cleanNow.isBefore(periodStart) && !cleanNow.isAfter(periodEnd);
+
+    String selectedDate =
+        existingTx?.date ?? (todayInPeriod ? today : _isoDate(periodStart));
 
     String selectedCategoryId = preselectedCategoryId ??
         existingTx?.categoryId ??
@@ -1358,8 +1782,8 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
     }
 
     bool saveAsRecurring = false;
-    bool rememberRuleForFuture = existingTx != null &&
-        existingTx.rawDescription.isNotEmpty;
+    bool rememberRuleForFuture =
+        existingTx != null && existingTx.rawDescription.isNotEmpty;
 
     showModalBottomSheet(
       context: context,
@@ -1511,8 +1935,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                               );
                               if (picked != null) {
                                 setModalState(() {
-                                  selectedDate =
-                                      '${picked.year}-${picked.month.toString().padLeft(2, '0')}-${picked.day.toString().padLeft(2, '0')}';
+                                  selectedDate = _isoDate(picked);
                                 });
                               }
                             },
@@ -1785,19 +2208,28 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
   }
 
   // ===========================================================================
-  // TAB 1: DASHBOARD & SPENDING INSIGHTS
+  // TAB 1: DASHBOARD, SAFE-TO-SPEND, SUBSCRIPTIONS & SPENDING INSIGHTS
   // ===========================================================================
 
   Widget _buildDashboardTab() {
-    final monthTxs = _getMonthTransactions();
-    final double totalIncome = monthTxs
+    final periodTxs = _getPeriodTransactions();
+    final (periodStart, periodEnd) = _getActivePeriodRange();
+
+    final double totalIncome = periodTxs
         .where((t) => t.type == 'income')
         .fold(0.0, (sum, t) => sum + t.amount);
-    final double totalSpent = monthTxs
+    final double totalSpent = periodTxs
         .where((t) => t.type == 'expense')
         .fold(0.0, (sum, t) => sum + t.amount);
-    final double totalBudgeted =
-        _categories.fold(0.0, (sum, c) => sum + c.limit);
+
+    final Map<String, double> categoryRollovers = {};
+    double totalBudgeted = 0.0;
+    for (final cat in _categories) {
+      final rollover = _getCategoryRollover(cat);
+      categoryRollovers[cat.id] = rollover;
+      totalBudgeted += cat.limit + rollover;
+    }
+
     final double remainingBudget = totalBudgeted - totalSpent;
     final double netCashFlow = totalIncome - totalSpent;
     final double overallProgress = totalBudgeted > 0
@@ -1806,6 +2238,18 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
     final int overallPct =
         totalBudgeted > 0 ? ((totalSpent / totalBudgeted) * 100).round() : 0;
 
+    // Safe to spend per day across remaining days in active period
+    final nowDay = DateTime.now();
+    final cleanToday = DateTime(nowDay.year, nowDay.month, nowDay.day);
+    int daysLeft = 1;
+    if (cleanToday.isBefore(periodStart)) {
+      daysLeft = periodEnd.difference(periodStart).inDays + 1;
+    } else if (!cleanToday.isAfter(periodEnd)) {
+      daysLeft = periodEnd.difference(cleanToday).inDays + 1;
+    }
+    final double safeToSpendPerDay =
+        remainingBudget > 0 ? remainingBudget / daysLeft : 0.0;
+
     Color overallBarColor = const Color(0xFF3B82F6);
     if (totalSpent > totalBudgeted) {
       overallBarColor = const Color(0xFFEF4444);
@@ -1813,10 +2257,9 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
       overallBarColor = const Color(0xFFF59E0B);
     }
 
-    // Group expenses by merchant/note to show "Where Your Money Went"
     final Map<String, double> merchantTotals = {};
     final Map<String, int> merchantCounts = {};
-    for (final tx in monthTxs.where((t) => t.type == 'expense')) {
+    for (final tx in periodTxs.where((t) => t.type == 'expense')) {
       final key = tx.note.trim().isEmpty ? 'Other' : tx.note.trim();
       merchantTotals[key] = (merchantTotals[key] ?? 0.0) + tx.amount;
       merchantCounts[key] = (merchantCounts[key] ?? 0) + 1;
@@ -1824,10 +2267,11 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
     final topMerchants = merchantTotals.entries.toList()
       ..sort((a, b) => b.value.compareTo(a.value));
 
+    final subscriptions = _detectSubscriptions();
+
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
       children: [
-        // Upload Bankwest PDF Banner Button
         InkWell(
           borderRadius: BorderRadius.circular(14),
           onTap: _isParsingPdf ? null : _pickAndParsePdfStatement,
@@ -1878,7 +2322,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
           children: [
             Expanded(
               child: _buildSummaryCard(
-                label: 'MONTHLY INCOME',
+                label: 'PERIOD INCOME',
                 value: _formatCurrency(totalIncome),
                 valueColor: const Color(0xFF10B981),
               ),
@@ -1886,7 +2330,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
             const SizedBox(width: 10),
             Expanded(
               child: _buildSummaryCard(
-                label: 'MONTHLY SPENT',
+                label: 'PERIOD SPENT',
                 value: _formatCurrency(totalSpent),
                 valueColor: const Color(0xFFEF4444),
               ),
@@ -1935,7 +2379,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                     crossAxisAlignment: CrossAxisAlignment.end,
                     children: [
                       const Text(
-                        'NET CASH FLOW',
+                        'SAFE / DAY ($daysLeftd LEFT)',
                         style: TextStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.bold,
@@ -1945,12 +2389,12 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        '${netCashFlow >= 0 ? '+' : ''}${_formatCurrency(netCashFlow)}',
+                        _formatCurrency(safeToSpendPerDay),
                         style: TextStyle(
                           fontSize: 17,
                           fontWeight: FontWeight.bold,
-                          color: netCashFlow >= 0
-                              ? const Color(0xFF10B981)
+                          color: safeToSpendPerDay > 0
+                              ? const Color(0xFF38BDF8)
                               : const Color(0xFFEF4444),
                         ),
                       ),
@@ -1973,14 +2417,14 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   Text(
-                    'Budgeted: ${_formatCurrency(totalBudgeted)}',
+                    'Budget + Rollover: ${_formatCurrency(totalBudgeted)}',
                     style: const TextStyle(
                       fontSize: 12,
                       color: Color(0xFF94A3B8),
                     ),
                   ),
                   Text(
-                    '$overallPct% used',
+                    'Net: ${netCashFlow >= 0 ? '+' : ''}${_formatCurrency(netCashFlow)} ($overallPct%)',
                     style: const TextStyle(
                       fontSize: 12,
                       color: Color(0xFF94A3B8),
@@ -2059,6 +2503,66 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
             ),
           ),
         ],
+        if (subscriptions.isNotEmpty) ...[
+          const SizedBox(height: 20),
+          const Text(
+            'Detected Subscriptions & Repeat Bills',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: const Color(0xFF1E293B),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: const Color(0xFF334155)),
+            ),
+            child: Column(
+              children: subscriptions.map((sub) {
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              sub.merchantName,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w600,
+                                fontSize: 13,
+                              ),
+                            ),
+                            Text(
+                              '${sub.cadence} • ${sub.occurrences}x seen (last ${sub.lastDate})',
+                              style: const TextStyle(
+                                fontSize: 11,
+                                color: Color(0xFF94A3B8),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Text(
+                        '~${_formatCurrency(sub.averageAmount)}',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 13,
+                          color: Color(0xFFF59E0B),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }).toList(),
+            ),
+          ),
+        ],
         const SizedBox(height: 20),
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -2088,18 +2592,23 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
         ),
         const SizedBox(height: 10),
         ..._categories.map((cat) {
-          final double spent = monthTxs
+          final double spent = periodTxs
               .where((t) => t.type == 'expense' && t.categoryId == cat.id)
               .fold(0.0, (sum, t) => sum + t.amount);
-          final double limit = cat.limit;
-          final double left = limit - spent;
-          final double rawRatio =
-              limit > 0 ? (spent / limit) : (spent > 0 ? 1.0 : 0.0);
+          final double rollover = categoryRollovers[cat.id] ?? 0.0;
+          final double effectiveLimit = cat.limit + rollover;
+          final double left = effectiveLimit - spent;
+          final double rawRatio = effectiveLimit > 0
+              ? (spent / effectiveLimit)
+              : (spent > 0 ? 1.0 : 0.0);
           final double progress = rawRatio.clamp(0.0, 1.0);
           final int pct = (rawRatio * 100).round();
 
+          final double prevSpend = _getPreviousMonthCategorySpend(cat.id);
+          final double deltaVsPrev = spent - prevSpend;
+
           Color barColor = Color(cat.colorValue);
-          if (spent > limit) {
+          if (spent > effectiveLimit) {
             barColor = const Color(0xFFEF4444);
           } else if (pct >= 85) {
             barColor = const Color(0xFFF59E0B);
@@ -2123,26 +2632,53 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Row(
-                          children: [
-                            Container(
-                              width: 10,
-                              height: 10,
-                              decoration: BoxDecoration(
-                                color: Color(cat.colorValue),
-                                shape: BoxShape.circle,
+                        Expanded(
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 10,
+                                height: 10,
+                                decoration: BoxDecoration(
+                                  color: Color(cat.colorValue),
+                                  shape: BoxShape.circle,
+                                ),
                               ),
-                            ),
-                            const SizedBox(width: 8),
-                            Text(
-                              cat.name,
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w600,
-                                fontSize: 15,
+                              const SizedBox(width: 8),
+                              Flexible(
+                                child: Text(
+                                  cat.name,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 15,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
                               ),
-                            ),
-                          ],
+                              if (rollover > 0) ...[
+                                const SizedBox(width: 6),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 1,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFF064E3B),
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    '+${_formatCurrency(rollover)} roll',
+                                    style: const TextStyle(
+                                      fontSize: 10,
+                                      color: Color(0xFF34D399),
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
                         ),
+                        const SizedBox(width: 8),
                         RichText(
                           text: TextSpan(
                             style: const TextStyle(
@@ -2158,7 +2694,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                                 ),
                               ),
                               TextSpan(
-                                  text: ' / ${_formatCurrency(limit)}'),
+                                  text: ' / ${_formatCurrency(effectiveLimit)}'),
                             ],
                           ),
                         ),
@@ -2180,7 +2716,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                       children: [
                         Text(
                           left >= 0
-                              ? '${_formatCurrency(left)} left (Tap to log)'
+                              ? '${_formatCurrency(left)} left'
                               : '${_formatCurrency(left.abs())} over budget',
                           style: TextStyle(
                             fontSize: 12,
@@ -2190,10 +2726,14 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                           ),
                         ),
                         Text(
-                          limit > 0 ? '$pct%' : '-',
-                          style: const TextStyle(
+                          prevSpend > 0
+                              ? 'vs last: ${deltaVsPrev >= 0 ? '+' : ''}${_formatCurrency(deltaVsPrev)}'
+                              : (effectiveLimit > 0 ? '$pct%' : '-'),
+                          style: TextStyle(
                             fontSize: 12,
-                            color: Color(0xFF94A3B8),
+                            color: prevSpend > 0 && deltaVsPrev > 0
+                                ? const Color(0xFFFBBF24)
+                                : const Color(0xFF94A3B8),
                           ),
                         ),
                       ],
@@ -2251,8 +2791,8 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
   // ===========================================================================
 
   Widget _buildTransactionsTab() {
-    final monthTxs = _getMonthTransactions();
-    final filtered = monthTxs.where((t) {
+    final periodTxs = _getPeriodTransactions();
+    final filtered = periodTxs.where((t) {
       if (_filterType != 'all' && t.type != _filterType) return false;
       if (_searchQuery.isEmpty) return true;
       final String q = _searchQuery.toLowerCase();
@@ -2311,7 +2851,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
           child: filtered.isEmpty
               ? Center(
                   child: Text(
-                    'No transactions in ${_formatYearMonthLabel(_activeYearMonth)}.',
+                    'No transactions in ${_formatActivePeriodLabel()}.',
                     style: const TextStyle(color: Color(0xFF94A3B8)),
                   ),
                 )
@@ -2454,13 +2994,102 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
   }
 
   // ===========================================================================
-  // TAB 3: BUDGETS
+  // TAB 3: BUDGETS & ROLLOVER SETTINGS
   // ===========================================================================
 
   Widget _buildCategoriesTab() {
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
       children: [
+        // Budget Period & Rollover Mode Card
+        Container(
+          padding: const EdgeInsets.all(14),
+          margin: const EdgeInsets.only(bottom: 16),
+          decoration: BoxDecoration(
+            color: const Color(0xFF1E293B),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: const Color(0xFF334155)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Budget Period Mode',
+                style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: ChoiceChip(
+                      label: const Text('Calendar Month'),
+                      selected: _periodMode == 'calendar',
+                      selectedColor: const Color(0xFF3B82F6),
+                      onSelected: (_) {
+                        setState(() => _periodMode = 'calendar');
+                        _saveData();
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: ChoiceChip(
+                      label: Text('Pay Cycle ($_payCycleStartDay–${_payCycleStartDay - 1})'),
+                      selected: _periodMode == 'paycycle',
+                      selectedColor: const Color(0xFF3B82F6),
+                      onSelected: (_) {
+                        setState(() => _periodMode = 'paycycle');
+                        _saveData();
+                      },
+                    ),
+                  ),
+                ],
+              ),
+              if (_periodMode == 'paycycle') ...[
+                const SizedBox(height: 8),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Text(
+                      'Cycle Start Day (1–28):',
+                      style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+                    ),
+                    Row(
+                      children: [
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          icon: const Icon(Icons.remove_circle_outline),
+                          onPressed: () {
+                            setState(() {
+                              _payCycleStartDay =
+                                  (_payCycleStartDay - 1).clamp(1, 28);
+                            });
+                            _saveData();
+                          },
+                        ),
+                        Text(
+                          'Day $_payCycleStartDay',
+                          style: const TextStyle(fontWeight: FontWeight.bold),
+                        ),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          icon: const Icon(Icons.add_circle_outline),
+                          onPressed: () {
+                            setState(() {
+                              _payCycleStartDay =
+                                  (_payCycleStartDay + 1).clamp(1, 28);
+                            });
+                            _saveData();
+                          },
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
         Container(
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
@@ -2508,7 +3137,19 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                   ),
                 ),
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 8),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                value: _selectedCatRollover,
+                activeColor: const Color(0xFF10B981),
+                title: const Text(
+                  'Roll over unspent balance from prior months',
+                  style: TextStyle(fontSize: 13),
+                ),
+                onChanged: (val) =>
+                    setState(() => _selectedCatRollover = val),
+              ),
+              const SizedBox(height: 8),
               const Text(
                 'Envelope Color',
                 style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
@@ -2614,7 +3255,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                         ),
                       ),
                       Text(
-                        'Monthly Target: ${_formatCurrency(cat.limit)}',
+                        'Target: ${_formatCurrency(cat.limit)}${cat.rolloverEnabled ? ' • Rollover ON' : ''}',
                         style: const TextStyle(
                           fontSize: 12,
                           color: Color(0xFF94A3B8),
@@ -2631,6 +3272,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                       _catNameController.text = cat.name;
                       _catLimitController.text = cat.limit.toStringAsFixed(2);
                       _selectedCatColor = cat.colorValue;
+                      _selectedCatRollover = cat.rolloverEnabled;
                     });
                   },
                 ),
@@ -2668,6 +3310,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
             name: name,
             limit: limit,
             colorValue: _selectedCatColor,
+            rolloverEnabled: _selectedCatRollover,
           );
         }
       } else {
@@ -2677,6 +3320,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
             name: name,
             limit: limit,
             colorValue: _selectedCatColor,
+            rolloverEnabled: _selectedCatRollover,
           ),
         );
       }
@@ -2692,6 +3336,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
       _catNameController.clear();
       _catLimitController.clear();
       _selectedCatColor = paletteColors[0];
+      _selectedCatRollover = false;
     });
   }
 
@@ -2730,8 +3375,119 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
   }
 
   // ===========================================================================
-  // TAB 4: DATA, SMART RULES & BACKUPS
+  // TAB 4: DATA, SMART RULES, FILE BACKUPS & RESTORE
   // ===========================================================================
+
+  Future<String?> _writeBackupFileToDevice(
+    String fileName,
+    String content,
+  ) async {
+    try {
+      String? dirPath = await FilePicker.platform.getDirectoryPath();
+      if (dirPath == null || dirPath.isEmpty) {
+        final fallback = Directory('/storage/emulated/0/Download');
+        if (await fallback.exists()) {
+          dirPath = fallback.path;
+        }
+      }
+      if (dirPath == null || dirPath.isEmpty) return null;
+
+      final fullPath = '$dirPath/$fileName';
+      final file = File(fullPath);
+      await file.writeAsString(content);
+      return fullPath;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  Future<void> _exportJsonFileToStorage() async {
+    final stamp = _todayString().replaceAll('-', '');
+    final jsonStr = _buildFullBackupJson();
+    final savedPath = await _writeBackupFileToDevice(
+      'pocketledger_backup_$stamp.json',
+      jsonStr,
+    );
+    if (savedPath != null) {
+      _showSnack('Saved JSON backup to $savedPath');
+    } else {
+      Clipboard.setData(ClipboardData(text: jsonStr));
+      _showSnack('Folder picker cancelled — JSON copied to clipboard instead.');
+    }
+  }
+
+  Future<void> _exportCsvFileToStorage() async {
+    final stamp = _todayString().replaceAll('-', '');
+    final csvStr = _buildCsvString();
+    final savedPath = await _writeBackupFileToDevice(
+      'pocketledger_export_$stamp.csv',
+      csvStr,
+    );
+    if (savedPath != null) {
+      _showSnack('Saved CSV export to $savedPath');
+    } else {
+      Clipboard.setData(ClipboardData(text: csvStr));
+      _showSnack('Folder picker cancelled — CSV copied to clipboard instead.');
+    }
+  }
+
+  Future<void> _pickAndRestoreJsonFile() async {
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['json'],
+        withData: true,
+      );
+      if (result == null || result.files.isEmpty) return;
+
+      final picked = result.files.first;
+      String? rawJson;
+      if (picked.bytes != null) {
+        rawJson = utf8.decode(picked.bytes!);
+      } else if (picked.path != null) {
+        rawJson = await File(picked.path!).readAsString();
+      }
+      if (rawJson == null || rawJson.trim().isEmpty) {
+        _showSnack('Could not read backup file.');
+        return;
+      }
+
+      _applyRestoredJson(rawJson);
+    } catch (e) {
+      _showSnack('Restore failed: $e');
+    }
+  }
+
+  void _applyRestoredJson(String rawJson) {
+    try {
+      final Map<String, dynamic> parsed = jsonDecode(rawJson.trim());
+      final List<dynamic> catList = parsed['categories'] ?? [];
+      final List<dynamic> txList = parsed['transactions'] ?? [];
+      final List<dynamic> recList = parsed['recurring'] ?? [];
+      final List<dynamic> ruleList = parsed['merchantRules'] ?? [];
+
+      setState(() {
+        _categories = catList
+            .map((e) => BudgetCategory.fromJson(Map<String, dynamic>.from(e)))
+            .toList();
+        _transactions = txList
+            .map((e) =>
+                BudgetTransaction.fromJson(Map<String, dynamic>.from(e)))
+            .toList();
+        _recurring = recList
+            .map((e) =>
+                RecurringTemplate.fromJson(Map<String, dynamic>.from(e)))
+            .toList();
+        _merchantRules = ruleList
+            .map((e) => MerchantRule.fromJson(Map<String, dynamic>.from(e)))
+            .toList();
+      });
+      _saveData();
+      _showSnack('Backup & smart rules restored!');
+    } catch (e) {
+      _showSnack('Invalid JSON backup format.');
+    }
+  }
 
   Widget _buildSettingsTab() {
     return ListView(
@@ -2756,7 +3512,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
               ),
               const SizedBox(height: 6),
               const Text(
-                'Keywords you have taught PocketLedger. When a Bankwest PDF contains these words, it auto-names and categorizes them.',
+                'Keywords you have taught PocketLedger. When a Bankwest PDF contains these words, it auto-names, categorizes, or skips them.',
                 style: TextStyle(fontSize: 13, color: Color(0xFF94A3B8)),
               ),
               const SizedBox(height: 12),
@@ -2771,9 +3527,9 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
               else
                 ..._merchantRules.map((rule) {
                   final bool isInc = rule.type == 'income';
-                  final String catName = isInc
-                      ? 'Income'
-                      : _getCategoryById(rule.categoryId).name;
+                  final String statusText = rule.ignoreTransfer
+                      ? 'Auto-Skip Transfer'
+                      : 'Category: ${isInc ? 'Income' : _getCategoryById(rule.categoryId).name}';
                   return ListTile(
                     contentPadding: EdgeInsets.zero,
                     title: Text(
@@ -2784,7 +3540,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                       ),
                     ),
                     subtitle: Text(
-                      'Category: $catName',
+                      statusText,
                       style: const TextStyle(
                         fontSize: 12,
                         color: Color(0xFF94A3B8),
@@ -2818,24 +3574,24 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               const Text(
-                'Backup & Spreadsheet Export',
+                'Backup Files & Exports',
                 style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 6),
               const Text(
-                'All data and learned rules stay offline on your phone. Copy a JSON backup or CSV export anytime.',
+                'Save timestamped backup files directly to your phone storage or pick a JSON file to restore.',
                 style: TextStyle(fontSize: 13, color: Color(0xFF94A3B8)),
               ),
               const SizedBox(height: 14),
               ElevatedButton.icon(
                 style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFF3B82F6),
+                  backgroundColor: const Color(0xFF10B981),
                   foregroundColor: Colors.white,
                   padding: const EdgeInsets.symmetric(vertical: 12),
                 ),
-                onPressed: _copyJsonBackup,
-                icon: const Icon(Icons.copy, size: 18),
-                label: const Text('Copy Full JSON Backup to Clipboard'),
+                onPressed: _exportJsonFileToStorage,
+                icon: const Icon(Icons.save_alt, size: 18),
+                label: const Text('Save JSON Backup File to Phone'),
               ),
               const SizedBox(height: 10),
               OutlinedButton.icon(
@@ -2844,9 +3600,9 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                   side: const BorderSide(color: Color(0xFF334155)),
                   padding: const EdgeInsets.symmetric(vertical: 12),
                 ),
-                onPressed: _copyCsvExport,
-                icon: const Icon(Icons.table_chart_outlined, size: 18),
-                label: const Text('Copy All Transactions as CSV'),
+                onPressed: _exportCsvFileToStorage,
+                icon: const Icon(Icons.file_download_outlined, size: 18),
+                label: const Text('Save CSV Export File to Phone'),
               ),
               const SizedBox(height: 10),
               OutlinedButton.icon(
@@ -2855,9 +3611,34 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                   side: const BorderSide(color: Color(0xFF334155)),
                   padding: const EdgeInsets.symmetric(vertical: 12),
                 ),
-                onPressed: _openRestoreJsonDialog,
-                icon: const Icon(Icons.restore, size: 18),
-                label: const Text('Restore from JSON Backup'),
+                onPressed: _pickAndRestoreJsonFile,
+                icon: const Icon(Icons.folder_open, size: 18),
+                label: const Text('Restore from JSON Backup File'),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextButton.icon(
+                      onPressed: _copyJsonBackup,
+                      icon: const Icon(Icons.copy, size: 16),
+                      label: const Text(
+                        'Copy JSON',
+                        style: TextStyle(fontSize: 12),
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: TextButton.icon(
+                      onPressed: _openRestoreJsonDialog,
+                      icon: const Icon(Icons.paste, size: 16),
+                      label: const Text(
+                        'Paste JSON',
+                        style: TextStyle(fontSize: 12),
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
@@ -2882,7 +3663,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
               ),
               const SizedBox(height: 6),
               const Text(
-                'Load these into any month with one tap on the Dashboard.',
+                'Load these into any period with one tap on the Dashboard.',
                 style: TextStyle(fontSize: 13, color: Color(0xFF94A3B8)),
               ),
               const SizedBox(height: 12),
@@ -2931,8 +3712,8 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                             color: Color(0xFFEF4444),
                           ),
                           onPressed: () {
-                            setState(() =>
-                                _recurring.removeWhere((item) => item.id == r.id));
+                            setState(() => _recurring
+                                .removeWhere((item) => item.id == r.id));
                             _saveData();
                           },
                         ),
@@ -2983,18 +3764,18 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
     );
   }
 
-  void _copyJsonBackup() {
-    final String jsonStr = const JsonEncoder.withIndent('  ').convert({
+  String _buildFullBackupJson() {
+    return const JsonEncoder.withIndent('  ').convert({
       'categories': _categories.map((e) => e.toJson()).toList(),
       'transactions': _transactions.map((e) => e.toJson()).toList(),
       'recurring': _recurring.map((e) => e.toJson()).toList(),
       'merchantRules': _merchantRules.map((e) => e.toJson()).toList(),
+      'periodMode': _periodMode,
+      'payCycleStartDay': _payCycleStartDay,
     });
-    Clipboard.setData(ClipboardData(text: jsonStr));
-    _showSnack('JSON backup (including smart rules) copied to clipboard!');
   }
 
-  void _copyCsvExport() {
+  String _buildCsvString() {
     final List<String> rows = ['Date,Type,Category,Description,BankText,Amount'];
     final sorted = List<BudgetTransaction>.from(_transactions)
       ..sort((a, b) => b.date.compareTo(a.date));
@@ -3009,7 +3790,16 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
           : (-t.amount).toStringAsFixed(2);
       rows.add('${t.date},${t.type},$safeCat,$safeNote,$safeRaw,$signedAmt');
     }
-    Clipboard.setData(ClipboardData(text: rows.join('\n')));
+    return rows.join('\n');
+  }
+
+  void _copyJsonBackup() {
+    Clipboard.setData(ClipboardData(text: _buildFullBackupJson()));
+    _showSnack('JSON backup (including smart rules) copied to clipboard!');
+  }
+
+  void _copyCsvExport() {
+    Clipboard.setData(ClipboardData(text: _buildCsvString()));
     _showSnack('CSV transactions copied to clipboard!');
   }
 
@@ -3043,38 +3833,8 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
               foregroundColor: Colors.white,
             ),
             onPressed: () {
-              try {
-                final Map<String, dynamic> parsed =
-                    jsonDecode(jsonCtrl.text.trim());
-                final List<dynamic> catList = parsed['categories'] ?? [];
-                final List<dynamic> txList = parsed['transactions'] ?? [];
-                final List<dynamic> recList = parsed['recurring'] ?? [];
-                final List<dynamic> ruleList = parsed['merchantRules'] ?? [];
-
-                setState(() {
-                  _categories = catList
-                      .map((e) =>
-                          BudgetCategory.fromJson(Map<String, dynamic>.from(e)))
-                      .toList();
-                  _transactions = txList
-                      .map((e) => BudgetTransaction.fromJson(
-                          Map<String, dynamic>.from(e)))
-                      .toList();
-                  _recurring = recList
-                      .map((e) => RecurringTemplate.fromJson(
-                          Map<String, dynamic>.from(e)))
-                      .toList();
-                  _merchantRules = ruleList
-                      .map((e) =>
-                          MerchantRule.fromJson(Map<String, dynamic>.from(e)))
-                      .toList();
-                });
-                _saveData();
-                Navigator.pop(ctx);
-                _showSnack('Backup & smart rules restored!');
-              } catch (e) {
-                _showSnack('Invalid JSON backup format.');
-              }
+              Navigator.pop(ctx);
+              _applyRestoredJson(jsonCtrl.text);
             },
             child: const Text('Restore'),
           ),
@@ -3109,6 +3869,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                 _transactions = [];
                 _recurring = [];
                 _merchantRules = [];
+                _periodMode = 'calendar';
               });
               _saveData();
               _showSnack('All data reset to defaults.');
@@ -3152,7 +3913,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                   onPressed: () => _shiftMonth(-1),
                 ),
                 Text(
-                  _formatYearMonthLabel(_activeYearMonth),
+                  _formatActivePeriodLabel(),
                   style: const TextStyle(
                     fontWeight: FontWeight.w600,
                     fontSize: 13,
@@ -3214,10 +3975,3 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
     );
   }
 }
-// === END OF COMPLETE FILE ===
-"""
-
-with open("main.dart", "w") as f:
-    f.write(dart_code)
-
-print("Lines:", len(dart_code.splitlines()))
