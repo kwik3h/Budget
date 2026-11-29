@@ -1,4 +1,4 @@
-name: Build APK & GitHub Pages
+name: Build PocketLedger APK & Web
 
 on:
   push:
@@ -12,7 +12,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: "pages"
+  group: pocketledger-pages
   cancel-in-progress: false
 
 jobs:
@@ -33,29 +33,40 @@ jobs:
         with:
           channel: 'stable'
 
-      - name: Generate Android Project & Compile APK
+      - name: Locate main.dart
+        id: find_main
         run: |
-          if [ -f "lib/main.dart" ]; then
-            cp lib/main.dart /tmp/user_main.dart
-          elif [ -f "lib/Main.dart" ]; then
-            cp lib/Main.dart /tmp/user_main.dart
-          elif [ -f "main.dart" ]; then
-            cp main.dart /tmp/user_main.dart
+          if [ -f "main.dart" ]; then
+            MAIN_SRC="main.dart"
           elif [ -f "Main.dart" ]; then
-            cp Main.dart /tmp/user_main.dart
+            MAIN_SRC="Main.dart"
+          elif [ -f "lib/main.dart" ]; then
+            MAIN_SRC="lib/main.dart"
+          elif [ -f "lib/Main.dart" ]; then
+            MAIN_SRC="lib/Main.dart"
           else
-            echo "Error: main.dart not found!"
+            echo "Error: main.dart not found in repository."
             exit 1
           fi
 
-          mkdir -p /tmp/pocketledger_app
-          cd /tmp/pocketledger_app
+          if [ ! -s "$MAIN_SRC" ]; then
+            echo "Error: $MAIN_SRC is empty."
+            exit 1
+          fi
+
+          cp "$MAIN_SRC" /tmp/pocketledger_main.dart
+          echo "Using source file: $MAIN_SRC ($(wc -l < /tmp/pocketledger_main.dart) lines)"
+
+      - name: Build Release APK
+        run: |
+          mkdir -p /tmp/pocketledger_android
+          cd /tmp/pocketledger_android
           flutter create --org com.kwik3h --project-name pocketledger --platforms android .
           flutter pub add shared_preferences file_picker syncfusion_flutter_pdf
           sed -i 's/android:label="pocketledger"/android:label="PocketLedger"/g' android/app/src/main/AndroidManifest.xml
-          cp /tmp/user_main.dart lib/main.dart
+          cp /tmp/pocketledger_main.dart lib/main.dart
           flutter build apk --release
-          cp build/app/outputs/flutter-apk/app-release.apk $GITHUB_WORKSPACE/PocketLedger.apk
+          cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/PocketLedger.apk"
 
       - name: Publish APK to GitHub Releases
         uses: softprops/action-gh-release@v2
@@ -78,31 +89,42 @@ jobs:
         with:
           channel: 'stable'
 
-      - name: Setup Pages
+      - name: Configure GitHub Pages
         id: pages
         uses: actions/configure-pages@v5
 
-      - name: Generate Web Project & Build
+      - name: Locate main.dart
         run: |
-          if [ -f "lib/main.dart" ]; then
-            cp lib/main.dart /tmp/user_main.dart
-          elif [ -f "lib/Main.dart" ]; then
-            cp lib/Main.dart /tmp/user_main.dart
-          elif [ -f "main.dart" ]; then
-            cp main.dart /tmp/user_main.dart
+          if [ -f "main.dart" ]; then
+            MAIN_SRC="main.dart"
           elif [ -f "Main.dart" ]; then
-            cp Main.dart /tmp/user_main.dart
+            MAIN_SRC="Main.dart"
+          elif [ -f "lib/main.dart" ]; then
+            MAIN_SRC="lib/main.dart"
+          elif [ -f "lib/Main.dart" ]; then
+            MAIN_SRC="lib/Main.dart"
           else
-            echo "Error: main.dart not found!"
+            echo "Error: main.dart not found in repository."
             exit 1
           fi
 
+          if [ ! -s "$MAIN_SRC" ]; then
+            echo "Error: $MAIN_SRC is empty."
+            exit 1
+          fi
+
+          cp "$MAIN_SRC" /tmp/pocketledger_main.dart
+          echo "Using source file: $MAIN_SRC ($(wc -l < /tmp/pocketledger_main.dart) lines)"
+
+      - name: Build Web App
+        run: |
           mkdir -p /tmp/pocketledger_web
           cd /tmp/pocketledger_web
           flutter create --org com.kwik3h --project-name pocketledger --platforms web .
           flutter pub add shared_preferences file_picker syncfusion_flutter_pdf
-          cp /tmp/user_main.dart lib/main.dart
-          flutter build web --release --base-href "/Budget/"
+          rm -f lib/main.dart
+          cp /tmp/pocketledger_main.dart lib/main.dart
+          flutter build web --release --target=lib/main.dart --base-href "/Budget/"
 
       - name: Upload Pages Artifact
         uses: actions/upload-pages-artifact@v3
