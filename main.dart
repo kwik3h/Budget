@@ -358,7 +358,7 @@ class DonutChartPainter extends CustomPainter {
         path.addOval(innerRect);
         path.fillType = PathFillType.evenOdd;
       } else {
-        final double gap = 0.025;
+        const double gap = 0.025;
         final double adjStart = startAngle + gap / 2;
         final double adjSweep = math.max(0.01, sweepAngle - gap);
         path.moveTo(
@@ -424,7 +424,6 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
   String _periodMode = 'calendar';
   int _payCycleStartDay = 15;
 
-  // 'all' or specific accountId
   String _selectedAccountFilter = 'all';
   int? _selectedPieSliceIndex;
 
@@ -902,7 +901,7 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
   }
 
   // ===========================================================================
-  // ACCOUNT-AWARE BANKWEST PDF STATEMENT IMPORTER
+  // ACCOUNT-AWARE BANKWEST PDF STATEMENT IMPORTER (FILE_PICKER 13.x SAFE)
   // ===========================================================================
 
   Future<void> _openAccountUploadPicker() async {
@@ -1027,21 +1026,20 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
     required String targetAccountId,
   }) async {
     try {
-      final FilePickerResult? result = await FilePicker.platform.pickFiles(
+      final List<PlatformFile> files = await FilePicker.pickFiles(
         type: FileType.custom,
         allowedExtensions: ['pdf'],
-        withData: true,
       );
-      if (result == null || result.files.isEmpty) return;
+      if (files.isEmpty) return;
 
       setState(() => _isParsingPdf = true);
 
-      final PlatformFile pickedFile = result.files.first;
-      final Uint8List? bytes = pickedFile.bytes;
+      final PlatformFile pickedFile = files.first;
+      final Uint8List bytes = await pickedFile.readAsBytes();
 
-      if (bytes == null || bytes.isEmpty) {
+      if (bytes.isEmpty) {
         setState(() => _isParsingPdf = false);
-        _showSnack('Could not read PDF bytes in this browser/session.');
+        _showSnack('Could not read PDF bytes.');
         return;
       }
 
@@ -1264,8 +1262,6 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
           toAccId = _defaultDestinationAccount(targetAccountId);
         }
 
-        // Prevent duplicate import if the matching transfer was already logged
-        // from the counterpart account's statement on the same date & amount.
         final bool alreadyImported = _transactions.any(
           (t) =>
               t.date == currentDateIso &&
@@ -3172,7 +3168,6 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
                 t.accountId == _selectedAccountFilter))
         .fold(0.0, (sum, t) => sum + t.amount);
 
-    // Net money moved into Savings & Investing accounts during this period
     final double savedAndInvested = periodTxs.where((t) {
       if (t.type != 'transfer') return false;
       final dest = _getAccountById(t.toAccountId);
@@ -4525,20 +4520,19 @@ class _BudgetHomeScreenState extends State<BudgetHomeScreen> {
   }
 
   // ===========================================================================
-  // TAB 4: DATA, SMART RULES, BACKUPS & RESTORE
+  // TAB 4: DATA, SMART RULES, BACKUPS & RESTORE (FILE_PICKER 13.x SAFE)
   // ===========================================================================
 
   Future<void> _pickAndRestoreJsonFile() async {
     try {
-      final FilePickerResult? result = await FilePicker.platform.pickFiles(
+      final List<PlatformFile> files = await FilePicker.pickFiles(
         type: FileType.custom,
         allowedExtensions: ['json'],
-        withData: true,
       );
-      if (result == null || result.files.isEmpty) return;
+      if (files.isEmpty) return;
 
-      final Uint8List? bytes = result.files.first.bytes;
-      if (bytes == null || bytes.isEmpty) {
+      final Uint8List bytes = await files.first.readAsBytes();
+      if (bytes.isEmpty) {
         _showSnack('Could not read JSON file bytes.');
         return;
       }
